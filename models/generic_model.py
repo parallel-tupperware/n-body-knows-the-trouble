@@ -14,6 +14,7 @@ import numpy as np
 from abc import ABC, abstractmethod
 from datetime import datetime
 
+
 try:
     import psutil
     _HAS_PSUTIL = True
@@ -28,6 +29,8 @@ DEFAULT_SIDE_LEN = 150  # domain side length for random initial conditions
 
 
 class GenericModel(ABC):
+    EXPECTED_COMPLEXITY = "O(N^2)"
+
     """
     Base class for all N-body solvers.
 
@@ -111,37 +114,7 @@ class GenericModel(ABC):
         """Return random (2, N) positions in [0, side_len)."""
         return side_len * np.random.rand(2, n_bodies)
 
-    @classmethod
-    def from_args(cls, args) -> "GenericModel":
-        """
-        Construct the right subclass from the parsed CLI ``args`` namespace.
 
-        Dispatches on ``args.processor``.
-        """
-        # ── Initial conditions ───────────────────────────────────────────
-        if args.initial_condition is not None:
-            positions = cls.load_initial_conditions(args.initial_condition)
-        else:
-            positions = cls.generate_random_positions(args.n_bodies)
-
-        # ── Common kwargs ────────────────────────────────────────────────
-        kwargs = dict(
-            positions=positions,
-            dt=args.dt,
-            n_timesteps=args.n_timesteps,
-            n_cores=getattr(args, "n_cores", None),
-        )
-
-        # ── Dispatch to subclass ─────────────────────────────────────────
-        processor_map: dict[str, type[GenericModel]] = {
-            "cpu-serial": CPUSerialModel,
-            "cpu-parallel": CPUParallelModel,
-            "gpu": GPUModel,
-        }
-        subclass = processor_map.get(args.processor)
-        if subclass is None:
-            raise ValueError(f"Unknown processor: {args.processor}")
-        return subclass(**kwargs)
 
     # ── Public interface ─────────────────────────────────────────────────
 
@@ -276,71 +249,3 @@ class GenericModel(ABC):
 #  Concrete solvers
 # ═════════════════════════════════════════════════════════════════════════════
 
-class CPUSerialModel(GenericModel):
-    """
-    Single-threaded CPU solver using Velocity-Verlet integration.
-
-    This is a direct port of the original Main.py logic.
-    """
-
-    def _run_solver(self) -> None:
-        Pos = self.Pos
-        Vel = self.Vel
-        dt = self.dt
-        N = self.n_bodies
-        mG = self.mG
-        r0 = self.r0
-
-        def calc_dist(current_pos):
-            dist = current_pos.reshape(2, N, 1) - current_pos.reshape(2, 1, N)
-            r = np.sqrt(dist[0] ** 2 + dist[1] ** 2)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                norm_dist = dist / r
-            return norm_dist, r
-
-        def calc_acc(current_pos):
-            norm_dist, r = calc_dist(current_pos)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                acc = norm_dist * mG / (r ** 2)
-            r_too_close = r < r0
-            acc[:, r_too_close] = 0
-            acc_summed = np.sum(acc, axis=1)
-            return acc_summed
-
-        def velocity_verlet(current_pos, current_vel, current_acc):
-            predicted_pos = current_pos + current_vel * dt + 0.5 * current_acc * dt ** 2
-            predicted_acc = calc_acc(predicted_pos)
-            predicted_vel = current_vel + 0.5 * dt * (current_acc + predicted_acc)
-            return predicted_pos, predicted_vel, predicted_acc
-
-        current_acc = calc_acc(Pos[:, :, 0])
-        for i in range(self.n_timesteps):
-            Pos[:, :, i + 1], Vel[:, :, i + 1], current_acc = velocity_verlet(
-                Pos[:, :, i], Vel[:, :, i], current_acc
-            )
-
-
-class CPUParallelModel(GenericModel):
-    """
-    Multi-core CPU solver (stub).
-
-    TODO: implement parallel force computation (e.g. with multiprocessing,
-          numba.prange, or joblib).
-    """
-
-    def _run_solver(self) -> None:
-        raise NotImplementedError(
-            "CPUParallelModel solver not yet implemented. "
-            f"Would use {self.n_cores} cores."
-        )
-
-
-class GPUModel(GenericModel):
-    """
-    GPU-accelerated solver (stub).
-
-    TODO: implement with CuPy, Numba CUDA, or PyCUDA.
-    """
-
-    def _run_solver(self) -> None:
-        raise NotImplementedError("GPUModel solver not yet implemented.")

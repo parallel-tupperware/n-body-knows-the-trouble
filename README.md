@@ -27,7 +27,15 @@ conda activate nbody
 ```
 n-body-knows-the-trouble/
 ├── main.py              # Main simulation CLI entry point
-├── models.py            # GenericModel ABC + CPUSerialModel / CPUParallelModel / GPUModel
+├── model_factory.py     # ModelFactory dispatching to solver classes
+├── models/              # Modular solver package
+│   ├── __init__.py
+│   ├── generic_model.py # GenericModel ABC (ICs, evaluation, saving)
+│   ├── cpu_serial_model.py
+│   ├── cpu_serial_barnes_hutt_model.py
+│   ├── cpu_serial_fmm_model.py
+│   ├── cpu_parallel_model.py
+│   └── gpu_model.py
 ├── renderers.py         # GenericRenderer ABC + DiscreteRenderer / DensityRenderer (+ CLI)
 ├── bench.py             # Benchmarking & complexity scaling analysis tool
 ├── environment.yml      # Conda environment definition
@@ -58,7 +66,9 @@ n-body-knows-the-trouble/
 
 | Argument | Type | Default | Description |
 |---|---|---|---|
-| `--processor` | string | **Required** | Choice of back-end: `cpu-serial`, `cpu-parallel`, or `gpu`. |
+| `--processor` | string | **Required** | Choice of back-end: `cpu-serial`, `cpu-serial-barnes-hutt`, `cpu-serial-fmm`, `cpu-parallel`, or `gpu`. |
+| `--theta` | float | `0.5` | Opening-angle threshold for Barnes-Hut / FMM solvers. |
+| `--fmm-order` | int | `5` | Multipole expansion order for `cpu-serial-fmm`. |
 | `--n-bodies` | int | None | Number of random particles to generate (mutually exclusive with `--initial-condition`). |
 | `--initial-condition` | path | None | Path to `.npy` file of shape `(N, 2)` with initial coordinates. |
 | `--dt` | float | **Required** | Integrator timestep $\Delta t$ (e.g. `0.05`). |
@@ -130,17 +140,19 @@ Video saved → renders/20261116_204010_e4f5a6b7_initial.mp4
 
 ## 4. How to Use the Benchmark Program (`bench.py`)
 
-`bench.py` analyzes how the computational runtime scales with particle count $N$. It performs log-log power-law regression to measure the empirical exponent $b$ in $T(N) = a \cdot N^b$, compares against theoretical $O(N^2)$, and plots a 4-panel performance graph.
+`bench.py` analyzes how computational runtime and memory scale with particle count $N$ across all available solver back-ends (skipping unimplemented stubs) and verifies whether each model matches its predicted Big-O complexity ($O(N^2)$, $O(N \log N)$, or $O(N)$). It fits empirical power-law models $T(N) = a \cdot N^b$ and plots a 4-panel comparison graph.
 
 ### CLI Arguments
 
 | Argument | Type | Default | Description |
 |---|---|---|---|
-| `--processor` | string | `cpu-serial` | Solver back-end to test (`cpu-serial`, `cpu-parallel`, `gpu`). |
-| `--n-bodies` | ints | `50 100 200 400 600 800 1000` | List of particle counts to benchmark. |
-| `--n-timesteps` | int | `100` | Number of timesteps per trial. |
+| `--processor` | strings | all registered | One or more solver back-ends (`cpu-serial`, `cpu-serial-barnes-hutt`, `cpu-serial-fmm`, `cpu-parallel`, `gpu`). |
+| `--theta` | float | `0.5` | Barnes-Hut / FMM opening-angle threshold. |
+| `--fmm-order` | int | `5` | Multipole expansion order for FMM. |
+| `--n-bodies` | ints | `200 400 600 800` | List of particle counts to benchmark. |
+| `--n-timesteps` | int | `20` | Number of timesteps per trial. |
 | `--dt` | float | `0.05` | Integration timestep size. |
-| `--repeats` | int | `3` | Number of repetitions per $N$ for averaging. |
+| `--repeats` | int | `2` | Number of repetitions per $N$ for averaging. |
 | `--warmup` | int | `1` | Number of untimed warmup iterations per $N$. |
 | `--output-plot` | path | `benchmarks/complexity_scaling.png` | Destination image file for plot. |
 | `--output-data` | path | `benchmarks/scaling_data.csv` | Destination CSV file for metrics. |
@@ -253,9 +265,9 @@ Video saved → renders/zoom.mp4
 
 ## 6. Guide for Group Members Implementing New Solvers
 
-To implement a new parallel CPU or GPU solver, open [models.py](models.py) and fill in the `_run_solver(self)` method in the respective class:
+To implement a new parallel CPU or GPU solver, open the corresponding file in `models/` and fill in the `_run_solver(self)` method in the respective class:
 
-- **Parallel CPU**: Edit `CPUParallelModel._run_solver` (e.g. using `multiprocessing`, `numba.prange`, or `joblib`).
-- **GPU**: Edit `GPUModel._run_solver` (e.g. using `CuPy`, PyCUDA, or Numba CUDA).
+- **Parallel CPU**: Edit `CPUParallelModel._run_solver` in [models/cpu_parallel_model.py](models/cpu_parallel_model.py) (e.g. using `multiprocessing`, `numba.prange`, or `joblib`).
+- **GPU**: Edit `GPUModel._run_solver` in [models/gpu_model.py](models/gpu_model.py) (e.g. using `CuPy`, PyCUDA, or Numba CUDA).
 
 Because all subclasses inherit from `GenericModel`, initial condition generation, timing, memory monitoring, result saving, benchmarking, and video rendering will automatically work without any extra boilerplate!

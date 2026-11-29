@@ -21,7 +21,7 @@ import os
 import argparse
 import sys
 
-from models import GenericModel
+from model_factory import ModelFactory
 from renderers import GenericRenderer
 
 
@@ -35,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--processor",
         required=True,
-        choices=["cpu-serial", "cpu-parallel", "gpu"],
+        choices=ModelFactory.available_processors(),
         help="Solver back-end to use.",
     )
     parser.add_argument(
@@ -43,6 +43,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Number of CPU cores (required when processor is cpu-parallel).",
+    )
+    parser.add_argument(
+        "--theta",
+        type=float,
+        default=0.5,
+        help="Opening-angle threshold for Barnes-Hut / FMM solvers (default: 0.5).",
+    )
+    parser.add_argument(
+        "--fmm-order",
+        type=int,
+        default=5,
+        help="Multipole expansion order for FMM solver (default: 5).",
     )
 
     # ── Initial conditions ───────────────────────────────────────────────
@@ -97,13 +109,13 @@ def validate_args(args: argparse.Namespace) -> None:
         sys.exit("Error: --n-cores is required when --processor is cpu-parallel.")
 
 
-def main() -> None:
+def main() -> None: 
     parser = build_parser()
     args = parser.parse_args()
     validate_args(args)
 
     # ── Build & run model ────────────────────────────────────────────────
-    model = GenericModel.from_args(args)
+    model = ModelFactory.from_args(args)
     model.solve(save=True)
 
     # ── Optional rendering ───────────────────────────────────────────────
