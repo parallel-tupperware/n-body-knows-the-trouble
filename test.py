@@ -41,6 +41,7 @@ if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
 import bench
+import install
 import main as main_cli
 import renderers
 from model_factory import ModelFactory
@@ -573,6 +574,114 @@ class TestBenchmarkTool(unittest.TestCase):
             with open(csv_out, newline="") as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual(len(rows), 4)  # 2 processors x 2 N values
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  7. Installer & DelftBlue HPC Configuration Tests
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestInstallerDelftBlue(unittest.TestCase):
+    def test_detect_delftblue_heuristics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_apps = Path(tmp) / "apps"
+            fake_scratch = Path(tmp) / "scratch"
+
+            self.assertTrue(
+                install.detect_delftblue(
+                    hostname="login01.delftblue.tudelft.nl",
+                    environ={},
+                    apps_dir=fake_apps,
+                    scratch_root=fake_scratch,
+                )
+            )
+            self.assertTrue(
+                install.detect_delftblue(
+                    hostname="node042",
+                    environ={"SLURM_CLUSTER_NAME": "delftblue"},
+                    apps_dir=fake_apps,
+                    scratch_root=fake_scratch,
+                )
+            )
+            self.assertFalse(
+                install.detect_delftblue(
+                    hostname="my-laptop.local",
+                    environ={"USER": "alice"},
+                    apps_dir=fake_apps,
+                    scratch_root=fake_scratch,
+                )
+            )
+
+            # Filesystem heuristic (/apps/generic + /scratch/<user>)
+            (fake_apps / "generic").mkdir(parents=True)
+            (fake_scratch / "alice").mkdir(parents=True)
+            self.assertTrue(
+                install.detect_delftblue(
+                    hostname="login02",
+                    environ={"USER": "alice"},
+                    apps_dir=fake_apps,
+                    scratch_root=fake_scratch,
+                )
+            )
+
+    def test_scratch_cache_redirection_and_prefix_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp) / "scratch_user"
+            scratch.mkdir()
+
+            env, cache_root = install.build_install_env({}, scratch_dir=scratch)
+            self.assertIsNotNone(cache_root)
+            self.assertTrue(env["CONDA_PKGS_DIRS"].startswith(str(scratch)))
+            self.assertTrue(env["PIP_CACHE_DIR"].startswith(str(scratch)))
+            self.assertTrue(env["TMPDIR"].startswith(str(scratch)))
+            self.assertTrue(Path(env["CONDA_PKGS_DIRS"]).is_dir())
+
+            # DelftBlue auto storage -> /scratch/$USER/conda_envs/nbody
+            prefix_auto = install.resolve_default_conda_prefix(
+                is_delftblue=True,
+                env_storage="auto",
+                env_name="nbody",
+                explicit_prefix=None,
+                scratch_dir=scratch,
+            )
+            self.assertEqual(prefix_auto, scratch / "conda_envs" / "nbody")
+
+            # DelftBlue home storage -> ~/conda_envs/nbody
+            prefix_home = install.resolve_default_conda_prefix(
+                is_delftblue=True,
+                env_storage="home",
+                env_name="nbody",
+                explicit_prefix=None,
+                scratch_dir=scratch,
+            )
+            self.assertEqual(prefix_home, Path.home() / "conda_envs" / "nbody")
+
+            # Local workstation default -> None (standard named conda env)
+            prefix_local = install.resolve_default_conda_prefix(
+                is_delftblue=False,
+                env_storage="auto",
+                env_name="nbody",
+                explicit_prefix=None,
+                scratch_dir=None,
+            )
+            self.assertIsNone(prefix_local)
+
+    def test_delftblue_login_node_cuda_selection_and_sbatch_template(self):
+        # Login node has driver_cuda=None; DelftBlue still selects CUDA 12 wheels for V100/A100
+        torch_tag, numba_extra = install.select_cuda_tags(None, is_delftblue=True)
+        self.assertEqual((torch_tag, numba_extra), ("cu126", "cu12"))
+
+        script = install.format_delftblue_sbatch_script(
+            activate_target="/scratch/netid/conda_envs/nbody",
+            mode="conda",
+            conda_base=None,
+            loaded_via_module=True,
+        )
+        self.assertIn("#SBATCH --gpus-per-task=1", script)
+        self.assertNotIn("--gres=gpu", script)
+        self.assertIn("module load miniconda3", script)
+        self.assertIn("unset CONDA_SHLVL", script)
+        self.assertIn("etc/profile.d/conda.sh", script)
+        self.assertIn('conda activate "/scratch/netid/conda_envs/nbody"', script)
 
 
 if __name__ == "__main__":
