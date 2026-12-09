@@ -2,8 +2,12 @@ from models.generic_model import GenericModel
 from models.cpu_serial_model import CPUSerialModel
 from models.cpu_serial_barnes_hutt_model import CPUSerialBarnesHuttModel
 from models.cpu_serial_fmm_model import CPUSerialFMMModel
+from models.cpu_numba_upper_triangle_model import CPUNumbaUpperTriangleModel
 from models.cpu_parallel_model import CPUParallelModel
 from models.gpu_model import GPUModel
+from models.gpu_pytorch_naive_model import GPUPyTorchNaiveModel
+from models.gpu_pytorch_upper_triangle_model import GPUPyTorchUpperTriangleModel
+from models.gpu_numba_model import GPUNumbaModel
 
 
 class ModelFactory:
@@ -11,8 +15,12 @@ class ModelFactory:
         "cpu-serial": CPUSerialModel,
         "cpu-serial-barnes-hutt": CPUSerialBarnesHuttModel,
         "cpu-serial-fmm": CPUSerialFMMModel,
+        "cpu-numba-upper-triangle": CPUNumbaUpperTriangleModel,
         "cpu-parallel": CPUParallelModel,
         "gpu": GPUModel,
+        "gpu-pytorch-naive": GPUPyTorchNaiveModel,
+        "gpu-pytorch-upper-triangle": GPUPyTorchUpperTriangleModel,
+        "gpu-numba": GPUNumbaModel,
     }
 
     @classmethod
@@ -36,8 +44,11 @@ class ModelFactory:
         Dispatches on ``args.processor``.
         """
         # ── Initial conditions ───────────────────────────────────────────
+        side_len = getattr(args, "side_len", None)
         if args.initial_condition is not None:
             positions = GenericModel.load_initial_conditions(args.initial_condition)
+        elif side_len is not None:
+            positions = GenericModel.generate_random_positions(args.n_bodies, side_len=side_len)
         else:
             positions = GenericModel.generate_random_positions(args.n_bodies)
 
@@ -48,10 +59,21 @@ class ModelFactory:
             n_timesteps=args.n_timesteps,
             n_cores=getattr(args, "n_cores", None),
         )
+        if getattr(args, "mG", None) is not None:
+            kwargs["mG"] = args.mG
+        if getattr(args, "r0", None) is not None:
+            kwargs["r0"] = args.r0
+        if side_len is not None:
+            kwargs["side_len"] = side_len
         if args.processor in ("cpu-serial-barnes-hutt", "cpu-serial-fmm") and getattr(args, "theta", None) is not None:
             kwargs["theta"] = args.theta
         if args.processor == "cpu-serial-fmm" and getattr(args, "fmm_order", None) is not None:
             kwargs["order"] = args.fmm_order
+        if args.processor == "gpu-numba":
+            if getattr(args, "n_tile_width", None) is not None:
+                kwargs["n_tile_width"] = args.n_tile_width
+            if getattr(args, "n_block_height", None) is not None:
+                kwargs["n_block_height"] = args.n_block_height
 
         # ── Dispatch to subclass ─────────────────────────────────────────
         subclass = cls.get_model_class(args.processor)

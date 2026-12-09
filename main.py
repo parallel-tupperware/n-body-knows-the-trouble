@@ -22,6 +22,7 @@ import argparse
 import sys
 
 from model_factory import ModelFactory
+from models.generic_model import DEFAULT_MG, DEFAULT_R0, DEFAULT_SIDE_LEN
 from renderers import GenericRenderer
 
 
@@ -56,6 +57,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=5,
         help="Multipole expansion order for FMM solver (default: 5).",
     )
+    parser.add_argument(
+        "--n-tile-width",
+        type=int,
+        default=32,
+        help="CUDA tile width (block x-dimension) for gpu-numba solver (default: 32).",
+    )
+    parser.add_argument(
+        "--n-block-height",
+        type=int,
+        default=8,
+        help="CUDA block height (block y-dimension) for gpu-numba solver (default: 8).",
+    )
 
     # ── Initial conditions ───────────────────────────────────────────────
     ic_group = parser.add_mutually_exclusive_group(required=True)
@@ -71,8 +84,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Number of bodies to generate randomly (used when no IC file is given).",
     )
+    parser.add_argument(
+        "--side-len",
+        type=float,
+        default=DEFAULT_SIDE_LEN,
+        help=f"Domain side length for random initial conditions (default: {DEFAULT_SIDE_LEN}).",
+    )
 
-    # ── Integration parameters ───────────────────────────────────────────
+    # ── Integration & physics parameters ─────────────────────────────────
     parser.add_argument(
         "--dt",
         type=float,
@@ -84,6 +103,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         required=True,
         help="Number of integration timesteps.",
+    )
+    parser.add_argument(
+        "--mG",
+        type=float,
+        default=DEFAULT_MG,
+        help=f"Gravitational parameter m*G (default: {DEFAULT_MG}).",
+    )
+    parser.add_argument(
+        "--r0",
+        type=float,
+        default=DEFAULT_R0,
+        help=f"Softening / minimum interaction radius (default: {DEFAULT_R0}).",
     )
 
     # ── Rendering (optional) ─────────────────────────────────────────────

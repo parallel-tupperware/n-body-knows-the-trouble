@@ -25,6 +25,7 @@ matplotlib.use("Agg")  # Non-interactive backend for headless environments
 import matplotlib.pyplot as plt
 
 from model_factory import ModelFactory
+from models.generic_model import DEFAULT_MG, DEFAULT_R0, DEFAULT_SIDE_LEN
 
 
 DEFAULT_N_BODIES = [200, 400, 600, 800, 1200, 1600, 2000]
@@ -68,6 +69,36 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_FMM_ORDER,
         help=f"Multipole expansion order for FMM (default: {DEFAULT_FMM_ORDER}).",
+    )
+    parser.add_argument(
+        "--n-tile-width",
+        type=int,
+        default=32,
+        help="CUDA tile width (block x-dimension) for gpu-numba solver (default: 32).",
+    )
+    parser.add_argument(
+        "--n-block-height",
+        type=int,
+        default=8,
+        help="CUDA block height (block y-dimension) for gpu-numba solver (default: 8).",
+    )
+    parser.add_argument(
+        "--mG",
+        type=float,
+        default=DEFAULT_MG,
+        help=f"Gravitational parameter m*G (default: {DEFAULT_MG}).",
+    )
+    parser.add_argument(
+        "--r0",
+        type=float,
+        default=DEFAULT_R0,
+        help=f"Softening / minimum interaction radius (default: {DEFAULT_R0}).",
+    )
+    parser.add_argument(
+        "--side-len",
+        type=float,
+        default=DEFAULT_SIDE_LEN,
+        help=f"Domain side length for random initial conditions (default: {DEFAULT_SIDE_LEN}).",
     )
     parser.add_argument(
         "--n-bodies",
@@ -125,6 +156,11 @@ def _make_model(processor: str, n_bodies: int, args: argparse.Namespace):
         n_cores=args.n_cores,
         theta=args.theta,
         fmm_order=args.fmm_order,
+        mG=args.mG,
+        r0=args.r0,
+        side_len=args.side_len,
+        n_tile_width=args.n_tile_width,
+        n_block_height=args.n_block_height,
     )
     return ModelFactory.from_args(model_args)
 
@@ -132,7 +168,7 @@ def _make_model(processor: str, n_bodies: int, args: argparse.Namespace):
 def run_benchmark_for_processor(processor: str, args: argparse.Namespace) -> list[dict] | None:
     """
     Execute the benchmark suite for a single processor across all requested N.
-    Returns None if the processor is an unimplemented stub (NotImplementedError).
+    Returns None if the processor is an unimplemented stub or unavailable.
     """
     model_cls = ModelFactory.get_model_class(processor)
     expected_big_o = getattr(model_cls, "EXPECTED_COMPLEXITY", "O(N^2)")
@@ -148,9 +184,14 @@ def run_benchmark_for_processor(processor: str, args: argparse.Namespace) -> lis
             n_cores=args.n_cores,
             theta=args.theta,
             fmm_order=args.fmm_order,
+            mG=args.mG,
+            r0=args.r0,
+            side_len=args.side_len,
+            n_tile_width=args.n_tile_width,
+            n_block_height=args.n_block_height,
         )
         ModelFactory.from_args(probe_args).evaluate(save=False, verbose=False)
-    except NotImplementedError as exc:
+    except (NotImplementedError, ImportError, RuntimeError) as exc:
         print(f"\n[SKIPPED] {processor} ({model_cls.__name__}): {exc}")
         return None
 
@@ -361,8 +402,12 @@ def plot_benchmark_results(
         "cpu-serial": ("#e74c3c", "o"),
         "cpu-serial-barnes-hutt": ("#2980b9", "s"),
         "cpu-serial-fmm": ("#27ae60", "^"),
+        "cpu-numba-upper-triangle": ("#16a085", "P"),
         "cpu-parallel": ("#8e44ad", "D"),
         "gpu": ("#d35400", "v"),
+        "gpu-pytorch-naive": ("#c0392b", "X"),
+        "gpu-pytorch-upper-triangle": ("#e67e22", "*"),
+        "gpu-numba": ("#f39c12", "h"),
     }
 
     ax1, ax2 = axes[0, 0], axes[0, 1]

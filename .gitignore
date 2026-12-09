@@ -9,8 +9,18 @@ renders/*.mp4
 !renders/.gitkeep
 !benchmarks/.gitkeep
 
-# Environment
+# Environment & local install artifacts (never commit installed resources)
 .env
 .venv
 env/
 venv/
+.conda/
+.conda_env/
+.conda_cache/
+.miniforge3/
+*.tar.bz2
+*.conda
+
+# Test & install logs
+logs/
+*.log
