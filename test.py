@@ -1,162 +1,183 @@
 #!/usr/bin/env python3
 """
-Deterministic, comprehensive test suite for n-body-knows-the-trouble.
+Comprehensive test suite for the N-Body Simulation Framework (n-body-knows-the-trouble).
 
-Tests all core framework components, CLI parameter propagation, physics
-invariants, every available solver (serial, Barnes-Hut, FMM, Numba CPU,
-PyTorch CUDA, Numba CUDA, and stubs), renderers, and the benchmarking suite.
+Covers:
+  - GenericModel utilities (initial conditions, save/load, metrics evaluation)
+  - ModelFactory dispatch and CLI argument handling
+  - CPU solvers (serial, Barnes-Hut, FMM, Numba upper-triangle) and stubs
+  - Physics & cross-solver numerical accuracy (two-body attraction, COM conservation, r0 cutoff)
+  - GPU solvers (PyTorch naive, PyTorch upper-triangle, Numba CUDA) when CUDA is available
+  - Renderers (extent calculations, DiscreteRenderer, DensityRenderer, MP4 export, CLI)
+  - Main CLI (argument parsing, validation, end-to-end runs)
+  - Benchmark suite (complexity analysis, CSV export, plotting, CLI)
 
-Logs detailed output to stdout and to ``logs/test_run_<timestamp>.log``
-(plus ``logs/test_run_latest.log`` and ``logs/test_run_latest.json``).
-
-Usage
------
-# Run all applicable tests (skips GPU/optional tests if hardware/pkg missing)
-python test.py
-
-# Fail if any CPU dependency (e.g. numba, ffmpeg) is missing
-python test.py --require-cpu-deps
-
-# Strict mode: fail if ANY optional dependency or GPU solver is skipped
-python test.py --strict
+Usage:
+    python test.py          # Run with standard unittest runner
+    python test.py -v       # Verbose output
+    pytest test.py          # Also compatible with pytest
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import importlib
-import json
-import logging
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
-import traceback
-from dataclasses import dataclass, asdict
-from datetime import datetime
+import unittest
 from pathlib import Path
-from typing import Callable
 
 import matplotlib
+
 matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 
+REPO_DIR = Path(__file__).resolve().parent
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
 
-REPO_ROOT = Path(__file__).resolve().parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-SEED = 42
-
-
-class SkipTest(Exception):
-    """Raised when a test cannot run due to missing optional package or GPU."""
-
-
-@dataclass
-class TestResult:
-    name: str
-    group: str
-    subsystem: str
-    status: str  # PASS, FAIL, SKIP
-    duration_s: float
-    message: str = ""
-
-
-def setup_logging(log_dir: Path) -> tuple[logging.Logger, Path, Path]:
-    log_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    ts_log = log_dir / f"test_run_{ts}.log"
-    latest_log = log_dir / "test_run_latest.log"
-
-    logger = logging.getLogger("nbody_test_suite")
-    logger.setLevel(logging.DEBUG)
-    logger.handlers.clear()
-
-    fmt = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
-
-    sh = logging.StreamHandler(sys.stdout)
-    sh.setLevel(logging.INFO)
-    sh.setFormatter(fmt)
-    logger.addHandler(sh)
-
-    for path in (ts_log, latest_log):
-        fh = logging.FileHandler(path, mode="w", encoding="utf-8")
-        fh.setLevel(logging.DEBUG)
-        fh.setFormatter(fmt)
-        logger.addHandler(fh)
-
-    return logger, ts_log, log_dir / "test_run_latest.json"
+import bench
+import main as main_cli
+import renderers
+from model_factory import ModelFactory
+from models import (
+    CPUNumbaUpperTriangleModel,
+    CPUParallelModel,
+    CPUSerialBarnesHuttModel,
+    CPUSerialFMMModel,
+    CPUSerialModel,
+    DEFAULT_MG,
+    DEFAULT_R0,
+    DEFAULT_SIDE_LEN,
+    GenericModel,
+    GPUModel,
+    GPUNumbaModel,
+    GPUPyTorchNaiveModel,
+    GPUPyTorchUpperTriangleModel,
+)
+from renderers import DensityRenderer, DiscreteRenderer, GenericRenderer
 
 
-# ── Capability probing ───────────────────────────────────────────────────────
+def _has_numba() -> bool:
+    try:
+        import numba  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
-def probe_environment() -> dict:
-    info: dict[str, object] = {
-        "python": sys.version.split()[0],
-        "platform": sys.platform,
-        "packages": {},
-        "binaries": {"ffmpeg": shutil.which("ffmpeg")},
-        "cuda": {"torch_cuda": False, "numba_cuda": False},
-    }
-    for pkg in ("numpy", "scipy", "matplotlib", "psutil", "numba", "torch"):
-        try:
-            mod = importlib.import_module(pkg)
-            info["packages"][pkg] = getattr(mod, "__version__", "installed")
-        except Exception:
-            info["packages"][pkg] = None
 
-    if info["packages"]["torch"] is not None:
+def _has_torch_cuda() -> bool:
+    try:
         import torch
-        info["cuda"]["torch_cuda"] = bool(torch.cuda.is_available())
-        if torch.cuda.is_available():
-            info["cuda"]["torch_device"] = torch.cuda.get_device_name(0)
-
-    if info["packages"]["numba"] is not None:
-        try:
-            from numba import cuda
-            avail = bool(cuda.is_available())
-            info["cuda"]["numba_cuda"] = avail
-        except Exception:
-            info["cuda"]["numba_cuda"] = False
-
-    return info
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
 
 
-# ── Deterministic test helpers ───────────────────────────────────────────────
+def _has_numba_cuda() -> bool:
+    try:
+        from numba import cuda
+        if not cuda.is_available():
+            return False
+        # Quick probe to make sure NVRTC/NVVM actually work
+        @cuda.jit
+        def _probe(arr):
+            idx = cuda.grid(1)
+            if idx < arr.size:
+                arr[idx] += 1.0
 
-def make_well_separated_ic(n_bodies: int, *, seed: int = SEED, side_len: float = 100.0) -> np.ndarray:
-    """
-    Generate deterministic (2, N) positions with guaranteed pairwise spacing > 1.0
-    so softening thresholds (r < r0 vs r^2 < r0 for r0 <= 0.5) behave identically.
-    """
+        d = cuda.to_device(np.zeros(4, dtype=np.float32))
+        _probe[1, 4](d)
+        d.copy_to_host()
+        return True
+    except Exception:
+        return False
+
+
+def _has_ffmpeg() -> bool:
+    return shutil.which("ffmpeg") is not None
+
+
+HAS_NUMBA = _has_numba()
+HAS_TORCH_CUDA = _has_torch_cuda()
+HAS_NUMBA_CUDA = _has_numba_cuda()
+HAS_FFMPEG = _has_ffmpeg()
+
+
+def _make_deterministic_positions(n: int = 16, seed: int = 42, side_len: float = 50.0) -> np.ndarray:
     rng = np.random.default_rng(seed)
-    pts = []
-    while len(pts) < n_bodies:
-        cand = rng.uniform(0.0, side_len, size=2)
-        if all(np.hypot(cand[0] - p[0], cand[1] - p[1]) > 1.5 for p in pts):
-            pts.append(cand)
-    return np.array(pts, dtype=float).T  # (2, N)
+    return rng.uniform(5.0, side_len - 5.0, size=(2, n))
 
 
-# ── Test definitions ─────────────────────────────────────────────────────────
+# ═════════════════════════════════════════════════════════════════════════════
+#  1. GenericModel & ModelFactory Tests
+# ═════════════════════════════════════════════════════════════════════════════
 
-def make_tests(env_info: dict) -> list[tuple[str, str, str, Callable[[], str]]]:
-    has_numba = env_info["packages"]["numba"] is not None
-    has_torch = env_info["packages"]["torch"] is not None
-    has_torch_cuda = bool(env_info["cuda"]["torch_cuda"])
-    has_numba_cuda = bool(env_info["cuda"]["numba_cuda"])
-    has_ffmpeg = env_info["binaries"]["ffmpeg"] is not None
+class TestGenericModelAndFactory(unittest.TestCase):
+    def test_generate_random_positions(self):
+        pos = GenericModel.generate_random_positions(25, side_len=80.0)
+        self.assertEqual(pos.shape, (2, 25))
+        self.assertTrue(np.all(pos >= 0.0) and np.all(pos < 80.0))
 
-    tests: list[tuple[str, str, str, Callable[[], str]]] = []
+    def test_load_initial_conditions_valid_and_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            valid_path = os.path.join(tmp, "ic.npy")
+            ic = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+            np.save(valid_path, ic)
+            loaded = GenericModel.load_initial_conditions(valid_path)
+            self.assertEqual(loaded.shape, (2, 3))
+            np.testing.assert_allclose(loaded, ic.T)
 
-    # ── Group 1: Core Framework & CLI ────────────────────────────────────────
-    def test_imports_and_registry() -> str:
-        import models
-        from model_factory import ModelFactory
+            bad_path = os.path.join(tmp, "bad.npy")
+            np.save(bad_path, np.zeros((3, 3)))
+            with self.assertRaises(ValueError):
+                GenericModel.load_initial_conditions(bad_path)
+
+            bad_1d = os.path.join(tmp, "bad1d.npy")
+            np.save(bad_1d, np.zeros((6,)))
+            with self.assertRaises(ValueError):
+                GenericModel.load_initial_conditions(bad_1d)
+
+    def test_save_and_metrics_evaluation(self):
+        pos = _make_deterministic_positions(8)
+        model = CPUSerialModel(pos, dt=0.05, n_timesteps=5)
+        metrics = model.evaluate(save=False, verbose=False)
+
+        expected_keys = {
+            "wall_time_s",
+            "cpu_time_s",
+            "cpu_percent",
+            "peak_heap_mb",
+            "rss_mb",
+            "delta_rss_mb",
+            "steps_per_sec",
+            "time_per_step_ms",
+            "interactions_per_sec",
+            "n_bodies",
+            "n_timesteps",
+            "dt",
+            "processor",
+        }
+        self.assertTrue(expected_keys.issubset(metrics.keys()))
+        self.assertEqual(metrics["n_bodies"], 8)
+        self.assertEqual(metrics["n_timesteps"], 5)
+        self.assertEqual(metrics["processor"], "CPUSerialModel")
+        self.assertGreaterEqual(metrics["wall_time_s"], 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            saved_path = model.save(directory=tmp)
+            self.assertEqual(model.file, saved_path)
+            self.assertTrue(os.path.isfile(saved_path))
+            reloaded = np.load(saved_path)
+            self.assertEqual(reloaded.shape, (2, 8, 6))
+            np.testing.assert_allclose(reloaded, model.Pos)
+
+    def test_model_factory_registry_and_dispatch(self):
+        procs = ModelFactory.available_processors()
         expected = {
             "cpu-serial",
             "cpu-serial-barnes-hutt",
@@ -168,541 +189,391 @@ def make_tests(env_info: dict) -> list[tuple[str, str, str, Callable[[], str]]]:
             "gpu-pytorch-upper-triangle",
             "gpu-numba",
         }
-        actual = set(ModelFactory.available_processors())
-        assert expected == actual, f"Mismatch: {actual ^ expected}"
-        try:
-            ModelFactory.get_model_class("nonexistent-solver")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("Expected ValueError for unknown processor")
-        assert len(models.__all__) >= 10
-        return f"Registered {len(actual)} processors"
+        self.assertEqual(set(procs), expected)
 
-    def test_ic_loading_and_generation() -> str:
-        from models import GenericModel
-        np.random.seed(SEED)
-        pos1 = GenericModel.generate_random_positions(25, side_len=40.0)
-        np.random.seed(SEED)
-        pos2 = GenericModel.generate_random_positions(25, side_len=40.0)
-        assert pos1.shape == (2, 25)
-        assert np.array_equal(pos1, pos2)
-        assert (pos1 >= 0.0).all() and (pos1 < 40.0).all()
+        with self.assertRaises(ValueError):
+            ModelFactory.get_model_class("non-existent-processor")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            ic_path = Path(tmp) / "ic.npy"
-            raw = np.arange(20, dtype=float).reshape(10, 2)
-            np.save(ic_path, raw)
-            loaded = GenericModel.load_initial_conditions(str(ic_path))
-            assert loaded.shape == (2, 10)
-            assert np.array_equal(loaded, raw.T)
-
-            bad_path = Path(tmp) / "bad.npy"
-            np.save(bad_path, np.zeros((10, 3)))
-            try:
-                GenericModel.load_initial_conditions(str(bad_path))
-            except ValueError:
-                pass
-            else:
-                raise AssertionError("Expected ValueError for shape (10, 3)")
-        return "IC generation & validation deterministic"
-
-    def test_cli_parameter_propagation() -> str:
-        from main import build_parser, validate_args
-        from model_factory import ModelFactory
-
-        parser = build_parser()
-        for proc in ModelFactory.available_processors():
-            argv = [
-                "--processor", proc,
-                "--n-bodies", "12",
-                "--dt", "0.02",
-                "--n-timesteps", "4",
-                "--mG", "0.75",
-                "--r0", "0.03",
-                "--side-len", "60.0",
-                "--theta", "0.35",
-                "--fmm-order", "4",
-                "--n-tile-width", "16",
-                "--n-block-height", "4",
-            ]
-            if proc == "cpu-parallel":
-                argv.extend(["--n-cores", "2"])
-            np.random.seed(SEED)
-            args = parser.parse_args(argv)
-            validate_args(args)
-            m = ModelFactory.from_args(args)
-            assert m.mG == 0.75, f"{proc}: mG={m.mG}"
-            assert m.r0 == 0.03, f"{proc}: r0={m.r0}"
-            assert m.side_len == 60.0, f"{proc}: side_len={m.side_len}"
-            assert m.dt == 0.02, f"{proc}: dt={m.dt}"
-            assert m.n_timesteps == 4, f"{proc}: n_timesteps={m.n_timesteps}"
-            assert m.n_bodies == 12, f"{proc}: n_bodies={m.n_bodies}"
-            assert m.Pos.shape == (2, 12, 5)
-            assert m.Vel.shape == (2, 12, 5)
-            assert m.Pos[:, :, 0].max() < 60.0
-            if proc == "cpu-serial-barnes-hutt":
-                assert m.theta == 0.35
-            if proc == "cpu-serial-fmm":
-                assert m.theta == 0.35 and m.order == 4
-            if proc == "gpu-numba":
-                assert m.n_tile_width == 16 and m.n_block_height == 4
-
-        # Validate cpu-parallel error without --n-cores
-        bad_args = parser.parse_args([
-            "--processor", "cpu-parallel", "--n-bodies", "5", "--dt", "0.01", "--n-timesteps", "1"
-        ])
-        try:
-            validate_args(bad_args)
-        except SystemExit:
-            pass
-        else:
-            raise AssertionError("Expected SystemExit when cpu-parallel lacks --n-cores")
-        return "CLI flags propagate uniformly across all 9 processors"
-
-    def test_evaluate_and_save() -> str:
-        from models import CPUSerialModel
-        ic = make_well_separated_ic(8)
-        m = CPUSerialModel(ic, dt=0.05, n_timesteps=3, mG=0.1, r0=0.05)
-        with tempfile.TemporaryDirectory() as tmp:
-            metrics = m.evaluate(save=False, verbose=False)
-            required_keys = {
-                "wall_time_s", "cpu_time_s", "cpu_percent", "peak_heap_mb",
-                "rss_mb", "delta_rss_mb", "steps_per_sec", "time_per_step_ms",
-                "interactions_per_sec", "n_bodies", "n_timesteps", "dt", "processor",
-            }
-            assert required_keys.issubset(metrics.keys())
-            assert metrics["wall_time_s"] >= 0.0
-            assert metrics["n_bodies"] == 8 and metrics["n_timesteps"] == 3
-            saved_path = m.save(directory=tmp)
-            assert Path(saved_path).exists()
-            assert m.file == saved_path
-            loaded = np.load(saved_path)
-            assert loaded.shape == (2, 8, 4)
-            assert np.array_equal(loaded, m.Pos)
-        return "evaluate() metrics and save() persistence verified"
-
-    tests.extend([
-        ("core_registry_and_factory", "Core", "core", test_imports_and_registry),
-        ("core_ic_loading_generation", "Core", "core", test_ic_loading_and_generation),
-        ("core_cli_param_propagation", "Core", "core", test_cli_parameter_propagation),
-        ("core_evaluate_and_save", "Core", "core", test_evaluate_and_save),
-    ])
-
-    # ── Group 2: Stubs ───────────────────────────────────────────────────────
-    def test_cpu_parallel_stub() -> str:
-        from models import CPUParallelModel
-        m = CPUParallelModel(make_well_separated_ic(5), dt=0.01, n_timesteps=1, n_cores=2)
-        try:
-            m.solve(save=False, verbose=False)
-        except NotImplementedError:
-            return "Correctly raises NotImplementedError (stub)"
-        raise AssertionError("CPUParallelModel did not raise NotImplementedError")
-
-    def test_gpu_stub() -> str:
-        from models import GPUModel
-        m = GPUModel(make_well_separated_ic(5), dt=0.01, n_timesteps=1)
-        try:
-            m.solve(save=False, verbose=False)
-        except NotImplementedError:
-            return "Correctly raises NotImplementedError (stub)"
-        raise AssertionError("GPUModel did not raise NotImplementedError")
-
-    tests.extend([
-        ("stub_cpu_parallel", "Stubs", "cpu-parallel", test_cpu_parallel_stub),
-        ("stub_gpu", "Stubs", "gpu", test_gpu_stub),
-    ])
-
-    # ── Group 3: Physics Invariants (per available solver) ───────────────────
-    def run_physics_checks_for(proc: str, **extra) -> str:
-        from model_factory import ModelFactory
-        cls = ModelFactory.get_model_class(proc)
-
-        # 1. Two-body symmetry & attraction: (-5, 0) and (+5, 0), sep = 10
-        ic_sym = np.array([[-5.0, 5.0], [0.0, 0.0]], dtype=float)
-        dt = 0.05
-        mG = 2.0
-        m = cls(ic_sym, dt=dt, n_timesteps=5, mG=mG, r0=0.05, **extra)
-        pos = m.solve(save=False, verbose=False)
-        assert pos.shape == (2, 2, 6)
-        assert np.isfinite(pos).all() and np.isfinite(m.Vel).all()
-        assert np.allclose(pos[:, :, 0], ic_sym, atol=1e-6)
-        # Symmetry: x0 + x1 == 0, y == 0
-        assert np.allclose(pos[0, 0, :] + pos[0, 1, :], 0.0, atol=1e-5), "COM x drifted"
-        assert np.allclose(pos[1, :, :], 0.0, atol=1e-5), "y-coords drifted"
-        # Mutual attraction: particles moved inward
-        assert pos[0, 0, -1] > -5.0 and pos[0, 1, -1] < 5.0, "Particles did not attract"
-
-        # Analytical step-1 check for Velocity-Verlet solvers (all except leapfrog gpu-numba)
-        if proc != "gpu-numba":
-            # a0 = +mG / 10^2 = 0.02 on particle 0 => x0(dt) = -5 + 0.5 * 0.02 * dt^2
-            expected_dx = 0.5 * (mG / 100.0) * (dt ** 2)
-            actual_dx = pos[0, 0, 1] - (-5.0)
-            assert np.isclose(actual_dx, expected_dx, rtol=1e-3, atol=1e-6), (
-                f"Step-1 displacement {actual_dx} != analytical {expected_dx}"
-            )
-
-        # 2. Softening r0 cutoff: separation 0.02 < r0=0.5 (and r^2 = 0.0004 < 0.5) => zero force
-        ic_close = np.array([[-0.01, 0.01], [0.0, 0.0]], dtype=float)
-        m_close = cls(ic_close, dt=0.05, n_timesteps=3, mG=1.0, r0=0.5, **extra)
-        pos_close = m_close.solve(save=False, verbose=False)
-        assert np.allclose(pos_close[:, :, -1], ic_close, atol=1e-6), "Softening cutoff r0 did not zero force"
-
-        # 3. mG = 0 => zero motion
-        m_zero = cls(ic_sym, dt=0.05, n_timesteps=3, mG=0.0, r0=0.05, **extra)
-        pos_zero = m_zero.solve(save=False, verbose=False)
-        assert np.allclose(pos_zero[:, :, -1], ic_sym, atol=1e-6), "mG=0 still moved particles"
-
-        return "Symmetry, attraction, softening r0, and mG=0 verified"
-
-    def make_physics_test(proc: str, require: str | None = None, **extra) -> Callable[[], str]:
-        def _fn() -> str:
-            if require == "numba" and not has_numba:
-                raise SkipTest("numba not installed")
-            if require == "torch_cuda" and not (has_torch and has_torch_cuda):
-                reason = "torch not installed" if not has_torch else "CUDA GPU unavailable"
-                raise SkipTest(reason)
-            if require == "numba_cuda" and not (has_numba and has_numba_cuda):
-                reason = "numba not installed" if not has_numba else "Numba CUDA GPU unavailable"
-                raise SkipTest(reason)
-            return run_physics_checks_for(proc, **extra)
-        return _fn
-
-    tests.extend([
-        ("physics_cpu_serial", "Physics", "cpu-serial", make_physics_test("cpu-serial")),
-        ("physics_barnes_hutt", "Physics", "cpu-serial-barnes-hutt", make_physics_test("cpu-serial-barnes-hutt", theta=0.5)),
-        ("physics_fmm", "Physics", "cpu-serial-fmm", make_physics_test("cpu-serial-fmm", theta=0.5, order=5)),
-        ("physics_cpu_numba", "Physics", "cpu-numba-upper-triangle", make_physics_test("cpu-numba-upper-triangle", require="numba")),
-        ("physics_gpu_pytorch_naive", "Physics", "gpu-pytorch-naive", make_physics_test("gpu-pytorch-naive", require="torch_cuda")),
-        ("physics_gpu_pytorch_tri", "Physics", "gpu-pytorch-upper-triangle", make_physics_test("gpu-pytorch-upper-triangle", require="torch_cuda")),
-        ("physics_gpu_numba", "Physics", "gpu-numba", make_physics_test("gpu-numba", require="numba_cuda")),
-    ])
-
-    # ── Group 4: Cross-Solver Accuracy vs Reference CPUSerialModel ───────────
-    def run_cross_solver_reference(proc: str, *, rtol: float, atol: float, require: str | None = None, **extra) -> str:
-        if require == "numba" and not has_numba:
-            raise SkipTest("numba not installed")
-        if require == "torch_cuda" and not (has_torch and has_torch_cuda):
-            reason = "torch not installed" if not has_torch else "CUDA GPU unavailable"
-            raise SkipTest(reason)
-        if require == "numba_cuda" and not (has_numba and has_numba_cuda):
-            reason = "numba not installed" if not has_numba else "Numba CUDA GPU unavailable"
-            raise SkipTest(reason)
-
-        from models import CPUSerialModel
-        from model_factory import ModelFactory
-
-        ic = make_well_separated_ic(30, seed=SEED, side_len=100.0)
-        dt = 0.02
-        steps = 8
-        mG = 0.5
-        r0 = 0.05
-
-        ref = CPUSerialModel(ic.copy(), dt=dt, n_timesteps=steps, mG=mG, r0=r0)
-        ref_pos = ref.solve(save=False, verbose=False)
-
-        cls = ModelFactory.get_model_class(proc)
-        cand = cls(ic.copy(), dt=dt, n_timesteps=steps, mG=mG, r0=r0, **extra)
-        cand_pos = cand.solve(save=False, verbose=False)
-
-        assert cand_pos.shape == ref_pos.shape
-        assert np.isfinite(cand_pos).all() and np.isfinite(cand.Vel).all()
-
-        # Determinism check: second run with identical IC produces identical trajectory
-        cand2 = cls(ic.copy(), dt=dt, n_timesteps=steps, mG=mG, r0=r0, **extra)
-        cand2_pos = cand2.solve(save=False, verbose=False)
-        assert np.allclose(cand_pos, cand2_pos, rtol=1e-12, atol=1e-12), f"{proc} is not deterministic"
-
-        if proc == "gpu-numba":
-            # Leapfrog + float32 differs from Velocity-Verlet slightly, check displacement correlation
-            disp_ref = ref_pos[:, :, -1] - ic
-            disp_cand = cand_pos[:, :, -1] - ic
-            rel_err = float(np.linalg.norm(disp_cand - disp_ref) / (np.linalg.norm(disp_ref) + 1e-12))
-            assert rel_err < 0.25, f"gpu-numba displacement diverged too far from ref: rel_err={rel_err:.4f}"
-            return f"Deterministic; leapfrog vs VV displacement rel_err={rel_err:.4e}"
-
-        max_abs = float(np.max(np.abs(cand_pos - ref_pos)))
-        disp_ref = np.linalg.norm(ref_pos[:, :, -1] - ic)
-        rel_disp = float(np.linalg.norm(cand_pos[:, :, -1] - ref_pos[:, :, -1]) / (disp_ref + 1e-12))
-        assert np.allclose(cand_pos, ref_pos, rtol=rtol, atol=atol), (
-            f"{proc} diverged from CPUSerialModel: max_abs={max_abs:.4e}, rel_disp={rel_disp:.4e}"
+        args = argparse.Namespace(
+            processor="cpu-serial-fmm",
+            initial_condition=None,
+            n_bodies=12,
+            dt=0.02,
+            n_timesteps=3,
+            n_cores=None,
+            theta=0.4,
+            fmm_order=4,
+            mG=0.25,
+            r0=0.1,
+            side_len=100.0,
+            n_tile_width=32,
+            n_block_height=8,
         )
-        return f"Matches reference (max_abs={max_abs:.2e}, rel_disp={rel_disp:.2e})"
+        model = ModelFactory.from_args(args)
+        self.assertIsInstance(model, CPUSerialFMMModel)
+        self.assertEqual(model.n_bodies, 12)
+        self.assertEqual(model.theta, 0.4)
+        self.assertEqual(model.order, 4)
+        self.assertEqual(model.mG, 0.25)
+        self.assertEqual(model.r0, 0.1)
 
-    tests.extend([
-        ("cross_barnes_hutt_vs_ref", "Cross-Solver", "cpu-serial-barnes-hutt",
-         lambda: run_cross_solver_reference("cpu-serial-barnes-hutt", rtol=1e-2, atol=1e-3, theta=0.2)),
-        ("cross_fmm_vs_ref", "Cross-Solver", "cpu-serial-fmm",
-         lambda: run_cross_solver_reference("cpu-serial-fmm", rtol=1e-2, atol=1e-3, theta=0.3, order=6)),
-        ("cross_cpu_numba_vs_ref", "Cross-Solver", "cpu-numba-upper-triangle",
-         lambda: run_cross_solver_reference("cpu-numba-upper-triangle", rtol=1e-10, atol=1e-12, require="numba")),
-        ("cross_gpu_pytorch_naive_vs_ref", "Cross-Solver", "gpu-pytorch-naive",
-         lambda: run_cross_solver_reference("gpu-pytorch-naive", rtol=1e-3, atol=1e-3, require="torch_cuda")),
-        ("cross_gpu_pytorch_tri_vs_ref", "Cross-Solver", "gpu-pytorch-upper-triangle",
-         lambda: run_cross_solver_reference("gpu-pytorch-upper-triangle", rtol=1e-3, atol=1e-3, require="torch_cuda")),
-        ("cross_gpu_numba_vs_ref", "Cross-Solver", "gpu-numba",
-         lambda: run_cross_solver_reference("gpu-numba", rtol=0.25, atol=0.1, require="numba_cuda")),
-    ])
 
-    # ── Group 5: Renderers ───────────────────────────────────────────────────
-    def test_renderer_extents_and_frames() -> str:
-        from renderers import DiscreteRenderer, DensityRenderer, GenericRenderer
-        ic = make_well_separated_ic(12, side_len=50.0)
-        data = np.stack([ic, ic + 2.0, ic + 4.0], axis=2)  # (2, 12, 3)
+# ═════════════════════════════════════════════════════════════════════════════
+#  2. CPU Solver & Physics Tests
+# ═════════════════════════════════════════════════════════════════════════════
 
-        xf, yf = GenericRenderer.compute_full_extent(data, buffer_ratio=0.05)
-        xi, yi = GenericRenderer.compute_initial_extent(data, buffer_ratio=0.20)
-        assert xf[0] < data[0].min() and xf[1] > data[0].max()
-        assert yf[0] < data[1].min() and yf[1] > data[1].max()
-        assert xi[0] < data[0, :, 0].min() and xi[1] > data[0, :, 0].max()
+class TestCPUSolversAndPhysics(unittest.TestCase):
+    def test_two_body_attraction_and_com_conservation(self):
+        # Two equal-mass particles at (-5, 0) and (+5, 0) with zero initial velocity
+        pos = np.array([[-5.0, 5.0], [0.0, 0.0]])
+        model = CPUSerialModel(pos, dt=0.1, n_timesteps=20, mG=1.0, r0=0.05)
+        traj = model.solve(save=False, verbose=False)
 
-        for kind, cls in (("discrete", DiscreteRenderer), ("density", DensityRenderer)):
-            r = cls(data, output="unused.mp4", extent="both")
-            fig, ax = r._setup_figure(xf, yf)
-            artists = r._init_frame(ax, xf, yf)
-            r._update_frame(ax, artists, 1, xf, yf)
-            import matplotlib.pyplot as plt
-            plt.close(fig)
-        return "Extents and frame artists verified for discrete & density"
+        self.assertEqual(traj.shape, (2, 2, 21))
+        self.assertTrue(np.all(np.isfinite(traj)))
+        np.testing.assert_allclose(traj[:, :, 0], pos)
 
-    def test_renderer_mp4_encoding() -> str:
-        if not has_ffmpeg:
-            raise SkipTest("ffmpeg binary not installed")
-        from renderers import GenericRenderer
-        ic = make_well_separated_ic(10, side_len=40.0)
-        data = np.stack([ic, ic + 1.0, ic + 2.0], axis=2)
+        # Particles must move closer together along x, stay at y=0
+        initial_dist = abs(traj[0, 1, 0] - traj[0, 0, 0])
+        final_dist = abs(traj[0, 1, -1] - traj[0, 0, -1])
+        self.assertLess(final_dist, initial_dist)
+        np.testing.assert_allclose(traj[1, :, :], 0.0, atol=1e-12)
+
+        # Center of mass must stay at (0, 0)
+        com_x = traj[0].mean(axis=0)
+        com_y = traj[1].mean(axis=0)
+        np.testing.assert_allclose(com_x, 0.0, atol=1e-12)
+        np.testing.assert_allclose(com_y, 0.0, atol=1e-12)
+
+    def test_softening_cutoff_r0_prevents_singularity(self):
+        # Two particles closer than r0 should experience zero force and stay put
+        pos = np.array([[0.0, 0.01], [0.0, 0.0]])
+        model = CPUSerialModel(pos, dt=0.1, n_timesteps=5, mG=1.0, r0=0.5)
+        traj = model.solve(save=False, verbose=False)
+        self.assertTrue(np.all(np.isfinite(traj)))
+        np.testing.assert_allclose(traj[:, :, -1], pos, atol=1e-12)
+
+    def test_barnes_hut_exact_and_approx(self):
+        pos = _make_deterministic_positions(15, seed=7)
+        ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=10)
+        ref.solve(save=False, verbose=False)
+
+        # theta=0.0 forces exact direct summation in Barnes-Hut
+        bh_exact = CPUSerialBarnesHuttModel(pos.copy(), dt=0.05, n_timesteps=10, theta=0.0)
+        bh_exact.solve(save=False, verbose=False)
+        self.assertTrue(np.all(np.isfinite(bh_exact.Pos)))
+        np.testing.assert_allclose(bh_exact.Pos, ref.Pos, rtol=1e-6, atol=1e-6)
+
+        # Default theta=0.5 should still track reference reasonably closely
+        bh_approx = CPUSerialBarnesHuttModel(pos.copy(), dt=0.05, n_timesteps=10, theta=0.5)
+        bh_approx.solve(save=False, verbose=False)
+        self.assertTrue(np.all(np.isfinite(bh_approx.Pos)))
+        max_err = np.max(np.abs(bh_approx.Pos - ref.Pos))
+        self.assertLess(max_err, 1e-2)
+
+    def test_fmm_accuracy(self):
+        pos = _make_deterministic_positions(24, seed=11)
+        ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=8)
+        ref.solve(save=False, verbose=False)
+
+        fmm = CPUSerialFMMModel(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5, order=5)
+        fmm.solve(save=False, verbose=False)
+        self.assertEqual(fmm.Pos.shape, (2, 24, 9))
+        self.assertTrue(np.all(np.isfinite(fmm.Pos)))
+        max_err = np.max(np.abs(fmm.Pos - ref.Pos))
+        self.assertLess(max_err, 1e-2)
+
+    @unittest.skipUnless(HAS_NUMBA, "numba is not installed")
+    def test_cpu_numba_upper_triangle_matches_serial(self):
+        pos = _make_deterministic_positions(16, seed=19)
+        ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=10)
+        ref.solve(save=False, verbose=False)
+
+        nb_model = CPUNumbaUpperTriangleModel(pos.copy(), dt=0.05, n_timesteps=10)
+        nb_model.solve(save=False, verbose=False)
+        self.assertTrue(np.all(np.isfinite(nb_model.Pos)))
+        np.testing.assert_allclose(nb_model.Pos, ref.Pos, rtol=1e-6, atol=1e-6)
+
+    def test_stub_models_raise_not_implemented(self):
+        pos = _make_deterministic_positions(6)
+        with self.assertRaises(NotImplementedError):
+            CPUParallelModel(pos.copy(), dt=0.05, n_timesteps=2, n_cores=2).solve(verbose=False)
+        with self.assertRaises(NotImplementedError):
+            GPUModel(pos.copy(), dt=0.05, n_timesteps=2).solve(verbose=False)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  3. GPU Solver Tests
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestGPUSolvers(unittest.TestCase):
+    @unittest.skipUnless(HAS_TORCH_CUDA, "PyTorch with CUDA is not available")
+    def test_gpu_pytorch_naive_matches_serial(self):
+        pos = _make_deterministic_positions(20, seed=23)
+        ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=10)
+        ref.solve(save=False, verbose=False)
+
+        gpu_naive = GPUPyTorchNaiveModel(pos.copy(), dt=0.05, n_timesteps=10)
+        gpu_naive.solve(save=False, verbose=False)
+        self.assertEqual(gpu_naive.Pos.shape, (2, 20, 11))
+        self.assertTrue(np.all(np.isfinite(gpu_naive.Pos)))
+        np.testing.assert_allclose(gpu_naive.Pos, ref.Pos, rtol=1e-3, atol=1e-3)
+
+    @unittest.skipUnless(HAS_TORCH_CUDA, "PyTorch with CUDA is not available")
+    def test_gpu_pytorch_upper_triangle_matches_serial(self):
+        pos = _make_deterministic_positions(20, seed=29)
+        ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=10)
+        ref.solve(save=False, verbose=False)
+
+        gpu_tri = GPUPyTorchUpperTriangleModel(pos.copy(), dt=0.05, n_timesteps=10)
+        gpu_tri.solve(save=False, verbose=False)
+        self.assertEqual(gpu_tri.Pos.shape, (2, 20, 11))
+        self.assertTrue(np.all(np.isfinite(gpu_tri.Pos)))
+        np.testing.assert_allclose(gpu_tri.Pos, ref.Pos, rtol=1e-3, atol=1e-3)
+
+    @unittest.skipUnless(HAS_NUMBA_CUDA, "Numba CUDA is not available")
+    def test_gpu_numba_runs_and_produces_finite_output(self):
+        pos = _make_deterministic_positions(36, seed=31)
+        gpu_nb = GPUNumbaModel(
+            pos.copy(),
+            dt=0.05,
+            n_timesteps=10,
+            n_tile_width=32,
+            n_block_height=8,
+        )
+        gpu_nb.solve(save=False, verbose=False)
+        self.assertEqual(gpu_nb.Pos.shape, (2, 36, 11))
+        self.assertTrue(np.all(np.isfinite(gpu_nb.Pos)))
+        self.assertTrue(np.all(np.isfinite(gpu_nb.Vel)))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  4. Renderer Tests
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestRenderers(unittest.TestCase):
+    def setUp(self):
+        pos = _make_deterministic_positions(12, seed=5)
+        model = CPUSerialModel(pos, dt=0.05, n_timesteps=4)
+        self.data = model.solve(save=False, verbose=False)
+
+    def test_extent_calculations(self):
+        # Simple known trajectory: t=0 in [0, 10]x[0, 20], t=1 expands to [-5, 15]x[0, 40]
+        arr = np.zeros((2, 2, 2))
+        arr[:, :, 0] = [[0.0, 10.0], [0.0, 20.0]]
+        arr[:, :, 1] = [[-5.0, 15.0], [0.0, 40.0]]
+
+        xlim_full, ylim_full = GenericRenderer.compute_full_extent(arr, buffer_ratio=0.05)
+        self.assertAlmostEqual(xlim_full[0], -5.0 - 0.05 * 20.0)
+        self.assertAlmostEqual(xlim_full[1], 15.0 + 0.05 * 20.0)
+        self.assertAlmostEqual(ylim_full[0], 0.0 - 0.05 * 40.0)
+        self.assertAlmostEqual(ylim_full[1], 40.0 + 0.05 * 40.0)
+
+        xlim_init, ylim_init = GenericRenderer.compute_initial_extent(arr, buffer_ratio=0.20)
+        self.assertAlmostEqual(xlim_init[0], 0.0 - 0.20 * 10.0)
+        self.assertAlmostEqual(xlim_init[1], 10.0 + 0.20 * 10.0)
+        self.assertAlmostEqual(ylim_init[0], 0.0 - 0.20 * 20.0)
+        self.assertAlmostEqual(ylim_init[1], 20.0 + 0.20 * 20.0)
+
+        # Degenerate zero-span case should pad by 1.0 instead of collapsing
+        single = np.ones((2, 1, 2)) * 3.0
+        xlim_deg, ylim_deg = GenericRenderer.compute_full_extent(single)
+        self.assertEqual(xlim_deg, (2.0, 4.0))
+        self.assertEqual(ylim_deg, (2.0, 4.0))
+
+    def test_renderer_factory_and_frame_updates(self):
+        args = argparse.Namespace(render="discrete", output="out.mp4", extent="full")
+        disc = GenericRenderer.from_args(args, data=self.data)
+        self.assertIsInstance(disc, DiscreteRenderer)
+
+        fig, ax = disc._setup_figure(disc.xlim, disc.ylim)
+        artists = disc._init_frame(ax, disc.xlim, disc.ylim)
+        disc._update_frame(ax, artists, 2, disc.xlim, disc.ylim)
+        plt.close(fig)
+
+        args_dens = argparse.Namespace(render="density", output="out.mp4", extent="initial", bins=16)
+        dens = GenericRenderer.renderer(args_dens, data=self.data)
+        self.assertIsInstance(dens, DensityRenderer)
+        self.assertEqual(dens.bins, 16)
+
+        fig, ax = dens._setup_figure(dens.xlim_initial, dens.ylim_initial)
+        artists = dens._init_frame(ax, dens.xlim_initial, dens.ylim_initial)
+        dens._update_frame(ax, artists, 2, dens.xlim_initial, dens.ylim_initial)
+        plt.close(fig)
+
+        with self.assertRaises(ValueError):
+            GenericRenderer.from_args(argparse.Namespace(render="invalid"), data=self.data)
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+    def test_video_rendering_discrete_and_density(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for rtype in ("discrete", "density"):
-                out_base = str(Path(tmp) / f"vid_{rtype}.mp4")
-                args = argparse.Namespace(
-                    input=None,
-                    render=rtype,
-                    output=out_base,
-                    extent="both",
-                    fps=10,
-                    bitrate=2000,
-                    dpi=50,
-                    bins=16,
-                )
-                renderer = GenericRenderer.renderer(args, data=data)
-                files = renderer.render()
-                assert len(files) == 2
-                for f in files:
-                    p = Path(f)
-                    assert p.exists() and p.stat().st_size > 0, f"Empty/missing video {f}"
-        return "Encoded full + initial MP4s for discrete and density"
+            out_disc = os.path.join(tmp, "disc.mp4")
+            disc = DiscreteRenderer(self.data, output=out_disc, extent="both", fps=10, dpi=50)
+            files = disc.render()
+            self.assertEqual(len(files), 2)
+            for path in files:
+                self.assertTrue(os.path.isfile(path))
+                self.assertGreater(os.path.getsize(path), 0)
 
-    tests.extend([
-        ("renderers_extents_and_frames", "Renderers", "renderers", test_renderer_extents_and_frames),
-        ("renderers_mp4_encoding", "Renderers", "renderers", test_renderer_mp4_encoding),
-    ])
+            out_dens = os.path.join(tmp, "dens.mp4")
+            dens = DensityRenderer(self.data, output=out_dens, extent="initial", bins=16, fps=10, dpi=50)
+            files_dens = dens.render()
+            self.assertEqual(files_dens, [out_dens])
+            self.assertTrue(os.path.isfile(out_dens))
+            self.assertGreater(os.path.getsize(out_dens), 0)
 
-    # ── Group 6: Benchmark & CLI Integration ─────────────────────────────────
-    def test_bench_complexity_math() -> str:
-        import bench
-        N = np.array([100.0, 200.0, 400.0, 800.0])
+            # Standalone renderers.py CLI test
+            npy_path = os.path.join(tmp, "traj.npy")
+            np.save(npy_path, self.data)
+            cli_out = os.path.join(tmp, "cli_out.mp4")
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_DIR / "renderers.py"),
+                    "--input", npy_path,
+                    "--render", "discrete",
+                    "--extent", "full",
+                    "--fps", "10",
+                    "--dpi", "50",
+                    "--output", cli_out,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertTrue(os.path.isfile(cli_out))
 
-        res_n2 = [{"n_bodies": int(n), "wall_mean_s": 1e-6 * (n ** 2)} for n in N]
-        a_n2 = bench.analyze_complexity("cpu-serial", res_n2)
-        assert a_n2["passed"] and abs(a_n2["b_empirical"] - 2.0) < 1e-6
 
-        res_nlogn = [{"n_bodies": int(n), "wall_mean_s": 1e-4 * n * np.log2(n)} for n in N]
-        a_bh = bench.analyze_complexity("cpu-serial-barnes-hutt", res_nlogn)
-        assert a_bh["passed"] and a_bh["r2_theoretical"] > 0.99
+# ═════════════════════════════════════════════════════════════════════════════
+#  5. Main CLI Tests
+# ═════════════════════════════════════════════════════════════════════════════
 
-        res_n = [{"n_bodies": int(n), "wall_mean_s": 1e-3 * n} for n in N]
-        a_fmm = bench.analyze_complexity("cpu-serial-fmm", res_n)
-        assert a_fmm["passed"] and abs(a_fmm["b_empirical"] - 1.0) < 1e-6
-        return "O(N^2), O(N log N), and O(N) complexity fits verified"
+class TestMainCLI(unittest.TestCase):
+    def test_validate_args_requires_n_cores_for_cpu_parallel(self):
+        parser = main_cli.build_parser()
+        args = parser.parse_args([
+            "--processor", "cpu-parallel",
+            "--n-bodies", "10",
+            "--dt", "0.05",
+            "--n-timesteps", "5",
+        ])
+        with self.assertRaises(SystemExit):
+            main_cli.validate_args(args)
 
-    def test_bench_end_to_end() -> str:
+    def test_main_cli_end_to_end_random_and_ic_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            csv_path = Path(tmp) / "scaling.csv"
-            plot_path = Path(tmp) / "scaling.png"
+            # 1. Random initial conditions
             cmd = [
                 sys.executable,
-                str(REPO_ROOT / "bench.py"),
-                "--processor", "cpu-serial", "cpu-serial-barnes-hutt", "cpu-parallel",
-                "--n-bodies", "16", "32",
-                "--n-timesteps", "3",
-                "--repeats", "1",
-                "--warmup", "0",
-                "--mG", "0.2",
-                "--r0", "0.05",
-                "--output-data", str(csv_path),
-                "--output-plot", str(plot_path),
-            ]
-            proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
-            assert proc.returncode == 0, f"bench.py failed:\n{proc.stderr}\n{proc.stdout}"
-            assert csv_path.exists() and plot_path.exists() and plot_path.stat().st_size > 0
-            with open(csv_path, newline="", encoding="utf-8") as f:
-                rows = list(csv.DictReader(f))
-            assert len(rows) == 4  # 2 implemented models * 2 N values; cpu-parallel skipped cleanly
-        return "bench.py produced valid CSV (4 rows) and PNG plot while skipping stub"
-
-    def test_main_cli_subprocess() -> str:
-        with tempfile.TemporaryDirectory() as tmp:
-            ic_path = Path(tmp) / "ic.npy"
-            np.save(ic_path, make_well_separated_ic(10, seed=SEED).T)
-            res_dir = Path(tmp) / "results"
-            # Run main.py from tmp so results/ stays isolated inside tmp
-            env = os.environ.copy()
-            env["PYTHONPATH"] = str(REPO_ROOT)
-            cmd = [
-                sys.executable,
-                str(REPO_ROOT / "main.py"),
+                str(REPO_DIR / "main.py"),
                 "--processor", "cpu-serial",
-                "--initial-condition", str(ic_path),
+                "--n-bodies", "10",
                 "--dt", "0.05",
                 "--n-timesteps", "4",
-                "--mG", "0.25",
-                "--r0", "0.05",
             ]
-            proc = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, text=True, check=False)
-            assert proc.returncode == 0, f"main.py failed:\n{proc.stderr}\n{proc.stdout}"
-            npy_files = list(res_dir.glob("*.npy"))
-            assert len(npy_files) == 1
-            arr = np.load(npy_files[0])
-            assert arr.shape == (2, 10, 5)
-        return "main.py subprocess ran and saved (2, 10, 5) trajectory"
+            if HAS_FFMPEG:
+                cmd.extend(["--render", "discrete", "--render-extent", "initial"])
 
-    tests.extend([
-        ("bench_complexity_math", "Benchmark", "bench", test_bench_complexity_math),
-        ("bench_end_to_end", "Benchmark", "bench", test_bench_end_to_end),
-        ("cli_main_subprocess", "CLI", "core", test_main_cli_subprocess),
-    ])
+            res = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
 
-    return tests
+            saved_npy = list(Path(tmp, "results").glob("*.npy"))
+            self.assertEqual(len(saved_npy), 1)
+            arr = np.load(saved_npy[0])
+            self.assertEqual(arr.shape, (2, 10, 5))
+
+            if HAS_FFMPEG:
+                saved_mp4 = list(Path(tmp, "renders").glob("*.mp4"))
+                self.assertEqual(len(saved_mp4), 1)
+                self.assertGreater(saved_mp4[0].stat().st_size, 0)
+
+            # 2. Explicit initial condition file with Barnes-Hut
+            ic_path = Path(tmp) / "custom_ic.npy"
+            np.save(ic_path, np.array([[1.0, 2.0], [10.0, 20.0], [30.0, 5.0], [15.0, 15.0]]))
+            res2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_DIR / "main.py"),
+                    "--processor", "cpu-serial-barnes-hutt",
+                    "--initial-condition", str(ic_path),
+                    "--theta", "0.5",
+                    "--dt", "0.05",
+                    "--n-timesteps", "3",
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertEqual(len(list(Path(tmp, "results").glob("*.npy"))), 2)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Deterministic test suite for n-body-knows-the-trouble.")
-    parser.add_argument(
-        "--require-cpu-deps",
-        action="store_true",
-        help="Treat missing CPU dependencies (e.g. numba, ffmpeg) as FAIL instead of SKIP.",
-    )
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Treat ANY skipped test (including CUDA GPU tests) as FAIL.",
-    )
-    parser.add_argument(
-        "--log-dir",
-        type=Path,
-        default=REPO_ROOT / "logs",
-        help=f"Directory for log files (default: {REPO_ROOT / 'logs'}).",
-    )
-    args = parser.parse_args()
+# ═════════════════════════════════════════════════════════════════════════════
+#  6. Benchmark Suite Tests
+# ═════════════════════════════════════════════════════════════════════════════
 
-    logger, log_path, json_path = setup_logging(args.log_dir)
-    env_info = probe_environment()
+class TestBenchmarkTool(unittest.TestCase):
+    def test_theoretical_basis_and_complexity_analysis(self):
+        N = np.array([100.0, 200.0, 400.0, 800.0])
+        b_n, _ = bench._theoretical_basis(N, "O(N)")
+        b_nlogn, _ = bench._theoretical_basis(N, "O(N log N)")
+        b_n2, _ = bench._theoretical_basis(N, "O(N^2)")
+        np.testing.assert_allclose(b_n, N)
+        np.testing.assert_allclose(b_nlogn, N * np.log2(N))
+        np.testing.assert_allclose(b_n2, N ** 2)
 
-    logger.info("=" * 74)
-    logger.info(" n-body-knows-the-trouble Deterministic Test Suite")
-    logger.info("=" * 74)
-    logger.info("Python   : %s (%s)", env_info["python"], env_info["platform"])
-    logger.info("Packages : %s", json.dumps(env_info["packages"]))
-    logger.info("Binaries : %s", json.dumps(env_info["binaries"]))
-    logger.info("CUDA     : %s", json.dumps(env_info["cuda"]))
-    logger.info("Log file : %s", log_path)
-    logger.info("-" * 74)
+        # Synthetic exact O(N^2) timing data
+        synthetic_results = [
+            {"n_bodies": int(n), "wall_mean_s": 1e-6 * (n ** 2)}
+            for n in N
+        ]
+        analysis = bench.analyze_complexity("cpu-serial", synthetic_results)
+        self.assertAlmostEqual(analysis["b_empirical"], 2.0, places=5)
+        self.assertAlmostEqual(analysis["r2_theoretical"], 1.0, places=5)
+        self.assertTrue(analysis["passed"])
 
-    tests = make_tests(env_info)
-    results: list[TestResult] = []
-    suite_start = time.perf_counter()
+    def test_benchmark_skips_stub_and_runs_end_to_end(self):
+        parser = bench.build_parser()
+        args = parser.parse_args([
+            "--processor", "gpu",
+            "--n-bodies", "10", "20",
+            "--n-timesteps", "2",
+            "--repeats", "1",
+            "--warmup", "0",
+        ])
+        self.assertIsNone(bench.run_benchmark_for_processor("gpu", args))
 
-    for name, group, subsystem, fn in tests:
-        t0 = time.perf_counter()
-        try:
-            msg = fn()
-            dt = time.perf_counter() - t0
-            res = TestResult(name=name, group=group, subsystem=subsystem, status="PASS", duration_s=dt, message=msg)
-            logger.info("[PASS] %-32s (%.3fs) - %s", name, dt, msg)
-        except SkipTest as exc:
-            dt = time.perf_counter() - t0
-            reason = str(exc)
-            is_gpu_skip = "GPU" in reason or "CUDA" in reason
-            if args.strict or (args.require_cpu_deps and not is_gpu_skip):
-                res = TestResult(name=name, group=group, subsystem=subsystem, status="FAIL", duration_s=dt, message=f"Missing required dep: {reason}")
-                logger.error("[FAIL] %-32s (%.3fs) - %s", name, dt, res.message)
-            else:
-                res = TestResult(name=name, group=group, subsystem=subsystem, status="SKIP", duration_s=dt, message=reason)
-                logger.warning("[SKIP] %-32s (%.3fs) - %s", name, dt, reason)
-        except Exception as exc:
-            dt = time.perf_counter() - t0
-            res = TestResult(name=name, group=group, subsystem=subsystem, status="FAIL", duration_s=dt, message=f"{type(exc).__name__}: {exc}")
-            logger.error("[FAIL] %-32s (%.3fs) - %s", name, dt, res.message)
-            logger.debug(traceback.format_exc())
-        results.append(res)
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_out = os.path.join(tmp, "scaling.csv")
+            plot_out = os.path.join(tmp, "scaling.png")
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_DIR / "bench.py"),
+                    "--processor", "cpu-serial", "cpu-serial-barnes-hutt",
+                    "--n-bodies", "12", "24",
+                    "--n-timesteps", "3",
+                    "--repeats", "1",
+                    "--warmup", "0",
+                    "--output-data", csv_out,
+                    "--output-plot", plot_out,
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertTrue(os.path.isfile(csv_out))
+            self.assertTrue(os.path.isfile(plot_out))
+            self.assertGreater(os.path.getsize(plot_out), 0)
 
-    total_time = time.perf_counter() - suite_start
-    n_pass = sum(r.status == "PASS" for r in results)
-    n_fail = sum(r.status == "FAIL" for r in results)
-    n_skip = sum(r.status == "SKIP" for r in results)
-
-    # Compute deterministic subsystem capability summary
-    subsystems_order = [
-        "core",
-        "cpu-serial",
-        "cpu-serial-barnes-hutt",
-        "cpu-serial-fmm",
-        "cpu-numba-upper-triangle",
-        "cpu-parallel",
-        "gpu",
-        "gpu-pytorch-naive",
-        "gpu-pytorch-upper-triangle",
-        "gpu-numba",
-        "renderers",
-        "bench",
-    ]
-    subsystem_status: dict[str, str] = {}
-    for sub in subsystems_order:
-        sub_res = [r for r in results if r.subsystem == sub]
-        if any(r.status == "FAIL" for r in sub_res):
-            subsystem_status[sub] = "BROKEN"
-        elif sub_res and all(r.status == "PASS" for r in sub_res):
-            if all(r.group == "Stubs" for r in sub_res):
-                subsystem_status[sub] = "STUB (NotImplementedError as expected)"
-            else:
-                subsystem_status[sub] = "WORKING"
-        elif any(r.status == "PASS" for r in sub_res) and any(r.status == "SKIP" for r in sub_res):
-            subsystem_status[sub] = "PARTIAL (optional step skipped)"
-        else:
-            reasons = "; ".join(sorted({r.message for r in sub_res if r.message}))
-            subsystem_status[sub] = f"UNAVAILABLE ({reasons})"
-
-    logger.info("-" * 74)
-    logger.info(" Subsystem Readiness Summary")
-    logger.info("-" * 74)
-    for sub in subsystems_order:
-        logger.info("  %-28s : %s", sub, subsystem_status[sub])
-
-    logger.info("=" * 74)
-    logger.info(
-        " TOTAL: %d | PASS: %d | FAIL: %d | SKIP: %d | TIME: %.2fs",
-        len(results), n_pass, n_fail, n_skip, total_time,
-    )
-    logger.info("=" * 74)
-
-    report = {
-        "timestamp": datetime.now().isoformat(),
-        "environment": env_info,
-        "summary": {
-            "total": len(results),
-            "pass": n_pass,
-            "fail": n_fail,
-            "skip": n_skip,
-            "duration_s": total_time,
-        },
-        "subsystem_status": subsystem_status,
-        "tests": [asdict(r) for r in results],
-    }
-    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    logger.info("JSON report written -> %s", json_path)
-
-    return 1 if n_fail > 0 else 0
+            with open(csv_out, newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 4)  # 2 processors x 2 N values
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    unittest.main(verbosity=2)

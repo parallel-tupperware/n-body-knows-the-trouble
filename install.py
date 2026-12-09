@@ -1,33 +1,17 @@
 #!/usr/bin/env python3
 """
-DelftBlue-compliant Conda environment installer for n-body-knows-the-trouble.
+Installation script for the N-Body Simulation Framework (n-body-knows-the-trouble).
 
-Follows TU Delft DHPC (DelftBlue) documentation best practices:
-  * Discovers ``conda`` / ``mamba`` on PATH or via Lmod ``module load``
-    (``2024r1`` / ``miniconda3`` / ``miniforge3``) without running ``conda init``
-    or modifying ``~/.bashrc``.
-  * Optionally bootstraps Miniforge3 on the fly if no conda binary exists.
-  * Redirects package caches (``CONDA_PKGS_DIRS`` and ``PIP_CACHE_DIR``) to
-    ``/scratch/$USER/...`` when running on DelftBlue (avoiding /home quota
-    exhaustion and BeeGFS small-file contention), or to a git-ignored local
-    cache directory otherwise.
-  * Installs all required packages on the fly into a local prefix
-    (default: ``./.conda_env``, excluded from git via ``.gitignore``) or a
-    user-specified ``--prefix`` / ``--name``.
+Installs all required CPU, rendering, and GPU (PyTorch CUDA + Numba CUDA)
+dependencies, automatically detecting the local NVIDIA GPU / CUDA driver version
+and verifying that both PyTorch and Numba CUDA kernels execute on the GPU.
 
-Usage examples
---------------
-# Standard local install (auto-detects GPU vs CPU and DelftBlue scratch)
-python install.py
-
-# On a DelftBlue login node (no GPU on login node, install CUDA 12.1 stack)
-python install.py --cuda 12.1
-
-# CPU-only install (no CUDA packages)
-python install.py --cpu-only
-
-# Preview all commands without modifying the system
-python install.py --cuda 12.1 --dry-run
+Usage:
+    python install.py                  # Auto-detect conda/venv & GPU
+    python install.py --mode conda     # Create/update conda env 'nbody'
+    python install.py --mode venv      # Create/update local .venv
+    python install.py --mode current   # Install into current Python environment
+    python install.py --cpu-only       # Skip GPU/CUDA packages
 """
 
 from __future__ import annotations
@@ -35,412 +19,439 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
-import urllib.request
 from pathlib import Path
 
+REPO_DIR = Path(__file__).resolve().parent
+ENV_YML = REPO_DIR / "environment.yml"
+DEFAULT_ENV_NAME = "nbody"
+DEFAULT_PYTHON_VERSION = "3.12"
 
-REPO_ROOT = Path(__file__).resolve().parent
-DEFAULT_PREFIX = REPO_ROOT / ".conda_env"
-DEFAULT_LOCAL_CACHE = REPO_ROOT / ".conda_cache"
-DEFAULT_LOCAL_MINIFORGE = REPO_ROOT / ".miniforge3"
-MINIFORGE_URL = (
-    "https://github.com/conda-forge/miniforge/releases/latest/download/"
-    "Miniforge3-Linux-x86_64.sh"
-)
-
-CORE_CONDA_PACKAGES = [
-    "numpy>=1.26",
+CORE_PIP_PACKAGES = [
+    "numpy>=1.26,<2.4",
     "scipy>=1.12",
     "matplotlib>=3.8",
     "psutil>=5.9",
-    "ffmpeg",
-    "numba",
-    "pip",
+    "numba>=0.60",
+]
+
+# Mapping from minimum supported CUDA driver version (major, minor) to
+# PyTorch wheel tag and numba-cuda extra.
+CUDA_WHEEL_MATRIX: list[tuple[tuple[int, int], str, str]] = [
+    ((12, 8), "cu128", "cu12"),
+    ((12, 6), "cu126", "cu12"),
+    ((12, 4), "cu124", "cu12"),
+    ((12, 1), "cu121", "cu12"),
+    ((11, 8), "cu118", "cu11"),
 ]
 
 
-def is_delftblue() -> bool:
-    """Heuristically detect whether we are running on TU Delft's DelftBlue cluster."""
-    user = os.environ.get("USER", "")
-    hostname = platform.node().lower()
-    scratch_user = Path(f"/scratch/{user}") if user else None
-    return (
-        "delftblue" in hostname
-        or (hostname.startswith("login") and scratch_user is not None and scratch_user.exists())
-        or (scratch_user is not None and scratch_user.is_dir() and os.access(scratch_user, os.W_OK))
-        or "SLURM_CLUSTER_NAME" in os.environ
-    )
-
-
-def has_nvidia_gpu() -> bool:
-    """Return True if an NVIDIA GPU is visible via nvidia-smi."""
-    if shutil.which("nvidia-smi") is None:
-        return False
-    res = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    return res.returncode == 0 and bool(res.stdout.strip())
-
-
-def find_conda_executable() -> tuple[str | None, str | None]:
-    """
-    Locate ``conda`` (or ``mamba``) either directly on PATH or via DelftBlue Lmod modules.
-
-    Returns
-    -------
-    (conda_bin, module_preamble)
-        ``conda_bin`` is the resolved executable path (or None if unavailable).
-        ``module_preamble`` is a bash snippet to load DelftBlue modules if needed.
-    """
-    for candidate in ("mamba", "conda"):
-        found = shutil.which(candidate)
-        if found:
-            return found, None
-
-    # Check common DelftBlue / user installations
-    user = os.environ.get("USER", "")
-    for base in (
-        DEFAULT_LOCAL_MINIFORGE,
-        Path(f"/scratch/{user}/.miniforge3") if user else None,
-        Path.home() / "miniforge3",
-        Path.home() / "miniconda3",
-    ):
-        if base is None:
-            continue
-        for exe in (base / "bin" / "mamba", base / "bin" / "conda"):
-            if exe.is_file() and os.access(exe, os.X_OK):
-                return str(exe), None
-
-    # Try Lmod module load (DelftBlue: module load 2024r1 miniconda3 / miniforge3)
-    for preamble in (
-        "module load 2024r1 miniconda3",
-        "module load 2024r1 miniforge3",
-        "module load miniconda3",
-        "module load miniforge3",
-    ):
-        probe = subprocess.run(
-            ["bash", "-lc", f"{preamble} >/dev/null 2>&1 && command -v conda"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        if probe.returncode == 0 and probe.stdout.strip():
-            return probe.stdout.strip().splitlines()[-1], preamble
-
-    return None, None
-
-
-def bootstrap_miniforge(target_dir: Path, *, dry_run: bool = False) -> str:
-    """
-    Download and install Miniforge3 on the fly into ``target_dir`` without
-    modifying ``~/.bashrc`` (no ``conda init``, compliant with DelftBlue docs).
-    """
-    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "amd64"):
-        raise RuntimeError(
-            f"Automatic Miniforge bootstrap only supports Linux x86_64, got {platform.system()} {platform.machine()}."
-        )
-
-    installer_path = target_dir.parent / "Miniforge3-Linux-x86_64.sh"
-    print(f"[bootstrap] No conda found; downloading Miniforge3 to {installer_path} ...")
-    if dry_run:
-        print(f"  [dry-run] download {MINIFORGE_URL} -> {installer_path}")
-        print(f"  [dry-run] bash {installer_path} -b -p {target_dir}")
-        return str(target_dir / "bin" / "conda")
-
-    target_dir.parent.mkdir(parents=True, exist_ok=True)
-    urllib.request.urlretrieve(MINIFORGE_URL, installer_path)
-    try:
-        subprocess.run(
-            ["bash", str(installer_path), "-b", "-u", "-p", str(target_dir)],
-            check=True,
-        )
-    finally:
-        if installer_path.exists():
-            installer_path.unlink()
-
-    conda_bin = target_dir / "bin" / "conda"
-    if not conda_bin.exists():
-        raise RuntimeError(f"Miniforge installation failed: {conda_bin} not found.")
-    return str(conda_bin)
-
-
-def resolve_cache_dirs(cache_dir: Path | None) -> tuple[Path, Path]:
-    """
-    Determine CONDA_PKGS_DIRS and PIP_CACHE_DIR.
-
-    On DelftBlue, redirects caches to ``/scratch/$USER`` to avoid exhausting the
-    ``/home`` quota and straining BeeGFS with small package files.
-    """
-    if cache_dir is not None:
-        base = cache_dir
-    elif is_delftblue():
-        user = os.environ.get("USER", "user")
-        base = Path(f"/scratch/{user}/.nbody_cache")
-    else:
-        base = DEFAULT_LOCAL_CACHE
-
-    return base / "conda_pkgs", base / "pip_cache"
+def print_header(title: str) -> None:
+    bar = "=" * 70
+    print(f"\n{bar}\n {title}\n{bar}")
 
 
 def run_cmd(
     cmd: list[str],
     *,
-    env: dict[str, str],
-    module_preamble: str | None = None,
-    dry_run: bool = False,
-) -> None:
-    """Execute a command (optionally inside a module-loaded bash shell) or print in dry-run."""
-    printable = " ".join(cmd)
-    if module_preamble:
-        printable = f"{module_preamble} && {printable}"
-    print(f"+ {printable}")
-    if dry_run:
-        return
+    check: bool = True,
+    capture: bool = False,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    print(f"$ {' '.join(cmd)}")
+    return subprocess.run(
+        cmd,
+        check=check,
+        text=True,
+        capture_output=capture,
+        env=env,
+    )
 
-    if module_preamble:
-        quoted = subprocess.list2cmdline(cmd) if os.name == "nt" else " ".join(
-            f"'{c}'" if any(ch in c for ch in " <>|&;$()*?[]{}!~'\"") else c for c in cmd
-        )
-        subprocess.run(
-            ["bash", "-lc", f"{module_preamble} && {quoted}"],
-            env=env,
+
+def detect_nvidia_gpu() -> tuple[bool, str | None, tuple[int, int] | None]:
+    """
+    Detect an NVIDIA GPU and the max CUDA version supported by the driver.
+
+    Returns:
+        (has_gpu, gpu_name, cuda_version_tuple)
+    """
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return False, None, None
+
+    try:
+        res = subprocess.run(
+            [nvidia_smi],
             check=True,
+            text=True,
+            capture_output=True,
         )
+    except (subprocess.SubprocessError, OSError):
+        return False, None, None
+
+    output = res.stdout
+    cuda_ver: tuple[int, int] | None = None
+    match = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", output)
+    if match:
+        cuda_ver = (int(match.group(1)), int(match.group(2)))
+
+    gpu_name: str | None = None
+    try:
+        name_res = subprocess.run(
+            [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        lines = [line.strip() for line in name_res.stdout.splitlines() if line.strip()]
+        if lines:
+            gpu_name = ", ".join(lines)
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+    return True, gpu_name, cuda_ver
+
+
+def select_cuda_tags(
+    driver_cuda: tuple[int, int] | None,
+    override: str | None = None,
+) -> tuple[str, str]:
+    """
+    Choose compatible (pytorch_cuda_tag, numba_cuda_extra) for the detected driver.
+    """
+    if override:
+        tag = override.lower().strip()
+        if not tag.startswith("cu"):
+            tag = f"cu{tag.replace('.', '')}"
+        numba_extra = "cu11" if tag.startswith("cu11") else "cu12"
+        return tag, numba_extra
+
+    if driver_cuda is None:
+        return "cu126", "cu12"
+
+    for min_ver, torch_tag, numba_extra in CUDA_WHEEL_MATRIX:
+        if driver_cuda >= min_ver:
+            return torch_tag, numba_extra
+
+    # Fallback for older CUDA 11 drivers
+    return "cu118", "cu11"
+
+
+def find_conda() -> str | None:
+    for candidate in ("mamba", "conda"):
+        path = shutil.which(candidate)
+        if path:
+            return path
+    return None
+
+
+def conda_env_exists(conda_exe: str, env_name: str) -> bool:
+    res = subprocess.run(
+        [conda_exe, "env", "list"],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    for line in res.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        first_token = stripped.split()[0]
+        if first_token == env_name:
+            return True
+    return False
+
+
+def get_conda_python(conda_exe: str, env_name: str) -> Path:
+    res = subprocess.run(
+        [conda_exe, "run", "-n", env_name, "python", "-c", "import sys; print(sys.executable)"],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    return Path(lines[-1])
+
+
+def setup_conda_env(conda_exe: str, env_name: str) -> Path:
+    print_header(f"Setting up Conda environment '{env_name}'")
+    if conda_env_exists(conda_exe, env_name):
+        print(f"Conda environment '{env_name}' already exists; updating from {ENV_YML.name}...")
+        if ENV_YML.exists():
+            run_cmd([conda_exe, "env", "update", "-n", env_name, "-f", str(ENV_YML)])
     else:
-        subprocess.run(cmd, env=env, check=True)
+        if ENV_YML.exists():
+            print(f"Creating conda environment '{env_name}' from {ENV_YML.name}...")
+            run_cmd([conda_exe, "env", "create", "-n", env_name, "-f", str(ENV_YML)])
+        else:
+            print(f"Creating conda environment '{env_name}' with Python {DEFAULT_PYTHON_VERSION}...")
+            run_cmd([
+                conda_exe,
+                "create",
+                "-y",
+                "-n",
+                env_name,
+                f"python={DEFAULT_PYTHON_VERSION}",
+                "pip",
+                "ffmpeg",
+            ])
+
+    return get_conda_python(conda_exe, env_name)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def setup_venv(venv_dir: Path) -> Path:
+    print_header(f"Setting up virtual environment at '{venv_dir}'")
+    if not venv_dir.exists():
+        run_cmd([sys.executable, "-m", "venv", str(venv_dir)])
+    else:
+        print(f"Virtual environment already exists at '{venv_dir}'.")
+
+    if platform.system() == "Windows":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
+
+
+def install_python_packages(
+    target_python: Path,
+    *,
+    install_gpu: bool,
+    torch_cuda_tag: str | None,
+    numba_cuda_extra: str | None,
+) -> None:
+    print_header("Installing Python dependencies")
+    pip_base = [str(target_python), "-m", "pip"]
+
+    run_cmd([*pip_base, "install", "--upgrade", "pip", "setuptools", "wheel"])
+    run_cmd([*pip_base, "install", *CORE_PIP_PACKAGES])
+
+    if install_gpu and torch_cuda_tag and numba_cuda_extra:
+        print_header(f"Installing GPU / CUDA libraries (PyTorch {torch_cuda_tag}, numba-cuda[{numba_cuda_extra}])")
+        # 1. PyTorch with CUDA support
+        torch_index = f"https://download.pytorch.org/whl/{torch_cuda_tag}"
+        run_cmd([*pip_base, "install", "torch", "--index-url", torch_index])
+
+        # 2. Numba CUDA + bundled NVIDIA CUDA runtime/NVRTC/NVVM libraries
+        # Using numba-cuda[cu12] (or cu11) ensures libNVVM, NVRTC, and cudart
+        # are available even when nvcc / system CUDA toolkit is not installed.
+        cuda_extra_pkgs = [f"numba-cuda[{numba_cuda_extra}]"]
+        if numba_cuda_extra == "cu12":
+            cuda_extra_pkgs.extend([
+                "cuda-bindings>=12.9.8,<13",
+                "nvidia-cuda-nvrtc-cu12",
+                "nvidia-cuda-runtime-cu12",
+                "nvidia-cuda-nvcc-cu12",
+                "nvidia-nvjitlink-cu12",
+            ])
+        elif numba_cuda_extra == "cu11":
+            cuda_extra_pkgs.extend([
+                "nvidia-cuda-nvrtc-cu11",
+                "nvidia-cuda-runtime-cu11",
+            ])
+        run_cmd([*pip_base, "install", *cuda_extra_pkgs])
+    else:
+        print_header("Installing CPU-only PyTorch")
+        run_cmd([*pip_base, "install", "torch"])
+
+
+def check_ffmpeg(target_python: Path) -> None:
+    env_bin = target_python.parent
+    ffmpeg_path = shutil.which("ffmpeg", path=f"{env_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    if ffmpeg_path:
+        print(f"[OK] ffmpeg found at: {ffmpeg_path}")
+    else:
+        print(
+            "[WARNING] ffmpeg was not found on PATH. Video rendering (renderers.py) requires ffmpeg.\n"
+            "          Install it via your package manager (e.g. 'sudo apt install ffmpeg' or 'conda install -c conda-forge ffmpeg')."
+        )
+
+
+def verify_installation(target_python: Path, *, expect_gpu: bool) -> bool:
+    print_header("Verifying installation")
+    verify_code = r"""
+import sys
+import numpy as np
+import scipy
+import matplotlib
+import psutil
+import numba as nb
+
+print(f"Python     : {sys.version.split()[0]}")
+print(f"NumPy      : {np.__version__}")
+print(f"SciPy      : {scipy.__version__}")
+print(f"Matplotlib : {matplotlib.__version__}")
+print(f"psutil     : {psutil.__version__}")
+print(f"Numba      : {nb.__version__}")
+
+# 1. Verify Numba CPU JIT
+@nb.njit
+def _cpu_add(a, b):
+    return a + b
+
+assert _cpu_add(2, 3) == 5, "Numba CPU JIT check failed"
+print("[OK] Numba CPU JIT works")
+
+# 2. Verify PyTorch
+import torch
+print(f"PyTorch    : {torch.__version__} (CUDA build: {torch.version.cuda})")
+torch_cuda_ok = torch.cuda.is_available()
+if torch_cuda_ok:
+    dev_name = torch.cuda.get_device_name(0)
+    x = torch.tensor([1.0, 2.0, 3.0], device="cuda:0")
+    y = (x * 2.0).sum().item()
+    assert abs(y - 12.0) < 1e-6, f"Unexpected PyTorch CUDA result: {y}"
+    print(f"[OK] PyTorch CUDA works on {dev_name}")
+else:
+    print("[INFO] PyTorch CUDA is NOT available")
+
+# 3. Verify Numba CUDA
+from numba import cuda
+numba_cuda_ok = False
+if cuda.is_available():
+    try:
+        @cuda.jit
+        def _gpu_scale(arr):
+            idx = cuda.grid(1)
+            if idx < arr.size:
+                arr[idx] *= 2.0
+
+        host_arr = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        dev_arr = cuda.to_device(host_arr)
+        _gpu_scale[1, 32](dev_arr)
+        result = dev_arr.copy_to_host()
+        assert np.allclose(result, [2.0, 4.0, 6.0, 8.0]), f"Unexpected Numba CUDA result: {result}"
+        numba_cuda_ok = True
+        print(f"[OK] Numba CUDA kernel execution works on {cuda.get_current_device().name.decode() if isinstance(cuda.get_current_device().name, bytes) else cuda.get_current_device().name}")
+    except Exception as exc:
+        print(f"[FAIL] Numba CUDA kernel execution failed: {exc}")
+else:
+    print("[INFO] Numba CUDA is NOT available")
+
+expect_gpu = bool(int(sys.argv[1]))
+if expect_gpu and not (torch_cuda_ok and numba_cuda_ok):
+    sys.exit(1)
+"""
+    env = os.environ.copy()
+    # Ensure conda/venv bin dir is on PATH for shared library lookup if needed
+    env["PATH"] = f"{target_python.parent}{os.pathsep}{env.get('PATH', '')}"
+    res = subprocess.run(
+        [str(target_python), "-c", verify_code, "1" if expect_gpu else "0"],
+        env=env,
+        text=True,
+    )
+    check_ffmpeg(target_python)
+    return res.returncode == 0
+
+
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Install all n-body-knows-the-trouble dependencies into a local Conda environment (DelftBlue compliant).",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    target_group = parser.add_mutually_exclusive_group()
-    target_group.add_argument(
-        "--prefix",
-        type=Path,
-        default=DEFAULT_PREFIX,
-        help=f"Local conda environment prefix path (default: {DEFAULT_PREFIX}).",
-    )
-    target_group.add_argument(
-        "--name",
-        type=str,
-        default=None,
-        help="Named conda environment instead of a local --prefix path.",
+        description="Install dependencies (including GPU/CUDA support) for n-body-knows-the-trouble."
     )
     parser.add_argument(
-        "--python",
-        type=str,
-        default="3.12",
-        help="Python version to install in the environment (default: 3.12).",
-    )
-    parser.add_argument(
-        "--cuda",
-        type=str,
+        "--mode",
+        choices=("auto", "conda", "venv", "current"),
         default="auto",
-        help="CUDA version for PyTorch & numba-cuda ('auto', '12.1', '12.4', '11.8', or 'cpu'). Default: 'auto'.",
+        help="Environment strategy (default: auto - uses conda if available, else .venv).",
+    )
+    parser.add_argument(
+        "--env-name",
+        default=DEFAULT_ENV_NAME,
+        help=f"Conda environment name (default: {DEFAULT_ENV_NAME}).",
+    )
+    parser.add_argument(
+        "--venv-dir",
+        type=Path,
+        default=REPO_DIR / ".venv",
+        help="Path for virtual environment when using --mode venv (default: ./.venv).",
     )
     parser.add_argument(
         "--cpu-only",
         action="store_true",
-        help="Force CPU-only installation (alias for --cuda cpu).",
+        help="Install CPU-only packages even if an NVIDIA GPU is detected.",
     )
     parser.add_argument(
-        "--cache-dir",
-        type=Path,
+        "--cuda-version",
         default=None,
-        help="Override directory for CONDA_PKGS_DIRS and PIP_CACHE_DIR (default: /scratch/$USER/.nbody_cache on DelftBlue, else ./.conda_cache).",
+        help="Override CUDA wheel tag (e.g. cu128, cu126, cu124, cu121, cu118).",
     )
     parser.add_argument(
-        "--bootstrap-conda",
+        "--skip-verify",
         action="store_true",
-        help="Download and install Miniforge3 on the fly if conda is not found.",
+        help="Skip post-installation verification checks.",
     )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Recreate the target environment if it already exists.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print installation steps and commands without executing them.",
-    )
-    return parser
+    return parser.parse_args()
 
 
 def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
+    args = parse_args()
 
-    delftblue = is_delftblue()
-    cuda_mode = "cpu" if args.cpu_only else args.cuda.lower()
-    if cuda_mode == "auto":
-        if has_nvidia_gpu():
-            cuda_mode = "12.1"
-            print("[detect] NVIDIA GPU detected -> selecting CUDA 12.1 packages.")
-        else:
-            cuda_mode = "cpu"
-            print("[detect] No NVIDIA GPU detected on this node -> selecting CPU-only packages.")
-            if delftblue:
-                print(
-                    "[hint] On a DelftBlue login node (which has no GPU), pass '--cuda 12.1' "
-                    "to install GPU-ready PyTorch and numba-cuda for compute nodes."
-                )
+    print_header("N-Body Simulation Installer (n-body-knows-the-trouble)")
 
-    conda_bin, module_preamble = find_conda_executable()
-    if conda_bin is None:
-        if args.bootstrap_conda:
-            user = os.environ.get("USER", "user")
-            bootstrap_dir = (
-                Path(f"/scratch/{user}/.miniforge3") if delftblue else DEFAULT_LOCAL_MINIFORGE
-            )
-            conda_bin = bootstrap_miniforge(bootstrap_dir, dry_run=args.dry_run)
-        else:
-            print(
-                "Error: No conda/mamba executable found on PATH or via Lmod modules "
-                "(miniconda3/miniforge3).\n"
-                "On DelftBlue run 'module load 2024r1 miniconda3' first, or pass --bootstrap-conda.",
-                file=sys.stderr,
-            )
+    # 1. Detect GPU / CUDA
+    has_gpu, gpu_name, driver_cuda = detect_nvidia_gpu()
+    install_gpu = (not args.cpu_only) and (has_gpu or args.cuda_version is not None)
+    torch_cuda_tag: str | None = None
+    numba_cuda_extra: str | None = None
+
+    if install_gpu:
+        torch_cuda_tag, numba_cuda_extra = select_cuda_tags(driver_cuda, args.cuda_version)
+        cuda_str = f"{driver_cuda[0]}.{driver_cuda[1]}" if driver_cuda else "override/default"
+        print(f"GPU detected     : {gpu_name or 'NVIDIA GPU'} (driver CUDA {cuda_str})")
+        print(f"Selected targets : PyTorch {torch_cuda_tag}, numba-cuda[{numba_cuda_extra}]")
+    elif args.cpu_only:
+        print("GPU install      : Skipped (--cpu-only)")
+    else:
+        print("GPU detected     : None (nvidia-smi not found); installing CPU-only stack.")
+
+    # 2. Choose environment strategy
+    conda_exe = find_conda()
+    mode = args.mode
+    if mode == "auto":
+        mode = "conda" if conda_exe else "venv"
+
+    if mode == "conda":
+        if not conda_exe:
+            print("ERROR: --mode conda requested, but neither 'conda' nor 'mamba' was found on PATH.", file=sys.stderr)
             return 1
-
-    pkgs_dir, pip_cache_dir = resolve_cache_dirs(args.cache_dir)
-    if not args.dry_run:
-        pkgs_dir.mkdir(parents=True, exist_ok=True)
-        pip_cache_dir.mkdir(parents=True, exist_ok=True)
-
-    env = os.environ.copy()
-    env["CONDA_PKGS_DIRS"] = str(pkgs_dir)
-    env["PIP_CACHE_DIR"] = str(pip_cache_dir)
-    env["CONDA_NO_PLUGINS"] = env.get("CONDA_NO_PLUGINS", "false")
-
-    env_flags = ["-n", args.name] if args.name else ["-p", str(args.prefix.resolve())]
-
-    print("=" * 72)
-    print(" n-body-knows-the-trouble Conda Installer")
-    print("=" * 72)
-    print(f" Environment mode : {'DelftBlue HPC' if delftblue else 'Local workstation'}")
-    print(f" Conda executable : {conda_bin}")
-    if module_preamble:
-        print(f" Module preamble  : {module_preamble}")
-    print(f" Target env       : {args.name if args.name else args.prefix.resolve()}")
-    print(f" CONDA_PKGS_DIRS  : {pkgs_dir}")
-    print(f" PIP_CACHE_DIR    : {pip_cache_dir}")
-    print(f" Compute target   : {'CPU-only' if cuda_mode == 'cpu' else f'CUDA {cuda_mode}'}")
-    print(" conda init       : skipped (DelftBlue best practice)")
-    print("=" * 72)
-
-    if args.force and not args.name and args.prefix.exists():
-        print(f"[clean] Removing existing prefix {args.prefix} (--force)")
-        if not args.dry_run:
-            shutil.rmtree(args.prefix)
-
-    # 1. Create environment with core conda-forge dependencies
-    env_exists = (not args.name) and args.prefix.exists()
-    if not env_exists:
-        create_cmd = [
-            conda_bin,
-            "create",
-            "-y",
-            *env_flags,
-            "-c",
-            "conda-forge",
-            "--override-channels",
-            f"python={args.python}",
-            *CORE_CONDA_PACKAGES,
-        ]
-        run_cmd(create_cmd, env=env, module_preamble=module_preamble, dry_run=args.dry_run)
+        target_python = setup_conda_env(conda_exe, args.env_name)
+    elif mode == "venv":
+        target_python = setup_venv(args.venv_dir)
     else:
-        print(f"[env] Existing environment found at {args.prefix}; updating packages.")
-        update_cmd = [
-            conda_bin,
-            "install",
-            "-y",
-            *env_flags,
-            "-c",
-            "conda-forge",
-            "--override-channels",
-            *CORE_CONDA_PACKAGES,
-        ]
-        run_cmd(update_cmd, env=env, module_preamble=module_preamble, dry_run=args.dry_run)
+        target_python = Path(sys.executable)
+        print(f"Using current Python environment: {target_python}")
 
-    # 2. Install PyTorch + CUDA / Numba-CUDA (or CPU-only PyTorch)
-    if cuda_mode == "cpu":
-        pytorch_cmd = [
-            conda_bin,
-            "install",
-            "-y",
-            *env_flags,
-            "-c",
-            "pytorch",
-            "-c",
-            "conda-forge",
-            "pytorch",
-            "cpuonly",
-        ]
-        run_cmd(pytorch_cmd, env=env, module_preamble=module_preamble, dry_run=args.dry_run)
-    else:
-        pytorch_cuda_cmd = [
-            conda_bin,
-            "install",
-            "-y",
-            *env_flags,
-            "-c",
-            "pytorch",
-            "-c",
-            "nvidia",
-            "-c",
-            "conda-forge",
-            "pytorch",
-            f"pytorch-cuda={cuda_mode}",
-        ]
-        run_cmd(pytorch_cuda_cmd, env=env, module_preamble=module_preamble, dry_run=args.dry_run)
-
-        numba_cuda_cmd = [
-            conda_bin,
-            "install",
-            "-y",
-            *env_flags,
-            "-c",
-            "conda-forge",
-            "-c",
-            "nvidia",
-            "numba-cuda",
-        ]
-        run_cmd(numba_cuda_cmd, env=env, module_preamble=module_preamble, dry_run=args.dry_run)
-
-    # 3. Verify imports inside the created environment
-    verify_code = (
-        "import numpy, scipy, matplotlib, psutil, numba, torch; "
-        "print('numpy:', numpy.__version__); "
-        "print('scipy:', scipy.__version__); "
-        "print('matplotlib:', matplotlib.__version__); "
-        "print('psutil:', psutil.__version__); "
-        "print('numba:', numba.__version__); "
-        "print('torch:', torch.__version__, 'cuda:', torch.cuda.is_available())"
+    # 3. Install Python & GPU packages
+    install_python_packages(
+        target_python,
+        install_gpu=install_gpu,
+        torch_cuda_tag=torch_cuda_tag,
+        numba_cuda_extra=numba_cuda_extra,
     )
-    verify_cmd = [conda_bin, "run", *env_flags, "python", "-c", verify_code]
-    run_cmd(verify_cmd, env=env, module_preamble=module_preamble, dry_run=args.dry_run)
 
-    # 4. Print activation instructions (without conda init)
-    conda_base = Path(conda_bin).resolve().parent.parent
-    env_target = args.name if args.name else str(args.prefix.resolve())
-    print("\nInstallation complete.")
-    print("To activate without modifying ~/.bashrc (DelftBlue recommended):")
-    if module_preamble:
-        print(f"  {module_preamble}")
-    print(f"  source {conda_base}/etc/profile.d/conda.sh")
-    print(f"  conda activate {env_target}")
-    print("\nThen run the test suite:")
-    print("  python test.py")
-    return 0
+    # 4. Verify installation
+    ok = True
+    if not args.skip_verify:
+        ok = verify_installation(target_python, expect_gpu=install_gpu)
+
+    print_header("Installation Complete" if ok else "Installation Completed with Warnings/Errors")
+    if mode == "conda":
+        print(f"Activate your environment with:\n  conda activate {args.env_name}")
+    elif mode == "venv":
+        activate_hint = (
+            f"{args.venv_dir}\\Scripts\\activate"
+            if platform.system() == "Windows"
+            else f"source {args.venv_dir}/bin/activate"
+        )
+        print(f"Activate your environment with:\n  {activate_hint}")
+
+    print("\nQuick GPU test commands:")
+    print("  python main.py --processor gpu-pytorch-naive --n-bodies 200 --dt 0.05 --n-timesteps 50")
+    print("  python main.py --processor gpu-pytorch-upper-triangle --n-bodies 200 --dt 0.05 --n-timesteps 50")
+    print("  python main.py --processor gpu-numba --n-bodies 200 --dt 0.05 --n-timesteps 50")
+
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
