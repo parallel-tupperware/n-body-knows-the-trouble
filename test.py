@@ -574,6 +574,62 @@ class TestBenchmarkTool(unittest.TestCase):
             with open(csv_out, newline="") as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual(len(rows), 4)  # 2 processors x 2 N values
+            self.assertIn("device", rows[0])
+            self.assertIn("peak_gpu_mem_mb", rows[0])
+
+    def test_benchmark_processor_groups_and_separate_gpu_plot(self):
+        self.assertEqual(
+            bench.resolve_processors(["all"]),
+            ModelFactory.available_processors(),
+        )
+        gpu_procs = bench.resolve_processors(["gpu-all"])
+        self.assertIn("gpu-pytorch-naive", gpu_procs)
+        self.assertIn("gpu-pytorch-upper-triangle", gpu_procs)
+        self.assertIn("gpu-numba", gpu_procs)
+        self.assertIn("cpu-numba-upper-triangle", bench.resolve_processors(["cpu-all"]))
+        self.assertEqual(
+            bench.derive_suffixed_plot_path("benchmarks/complexity_scaling.png", "gpu"),
+            "benchmarks/complexity_scaling_gpu.png",
+        )
+
+        if not (HAS_TORCH_CUDA or HAS_NUMBA_CUDA):
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_out = os.path.join(tmp, "scaling.csv")
+            plot_out = os.path.join(tmp, "scaling.png")
+            gpu_plot_out = os.path.join(tmp, "scaling_gpu.png")
+            cpu_plot_out = os.path.join(tmp, "scaling_cpu.png")
+
+            procs = ["cpu-serial"]
+            if HAS_NUMBA:
+                procs.append("cpu-numba-upper-triangle")
+            if HAS_TORCH_CUDA:
+                procs.extend(["gpu-pytorch-naive", "gpu-pytorch-upper-triangle"])
+            if HAS_NUMBA_CUDA:
+                procs.append("gpu-numba")
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_DIR / "bench.py"),
+                    "--processor", *procs,
+                    "--n-bodies", "16", "32",
+                    "--n-timesteps", "3",
+                    "--repeats", "1",
+                    "--warmup", "0",
+                    "--output-data", csv_out,
+                    "--output-plot", plot_out,
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            for path in (csv_out, plot_out, gpu_plot_out, cpu_plot_out):
+                self.assertTrue(os.path.isfile(path), msg=f"Missing expected output: {path}")
+                self.assertGreater(os.path.getsize(path), 0)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
