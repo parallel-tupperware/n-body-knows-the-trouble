@@ -13,8 +13,9 @@ Includes pre-configured architectural parameters for:
       - ``delftblue-gpu-a100-small`` : Phase 2 MIG slice (Xeon Gold 6448Y + A100 1g.10gb MIG)
       - ``delftblue-visual``         : Visualization node (2x Xeon Gold 6226R + Quadro RTX 4000)
       - ``delftblue-login``          : Login node (2x Xeon Gold 6226R, 32C, 384 GB RAM)
-  * User laptop:
-      - ``laptop-ryzen7-pro-6850u``  : AMD Ryzen 7 PRO 6850U (Zen 3+, 8C/16T, AVX2, LPDDR5-6400)
+  * User laptop & workstation:
+      - ``laptop-ryzen7-pro-6850u``       : AMD Ryzen 7 PRO 6850U (Zen 3+, 8C/16T, AVX2, LPDDR5-6400)
+      - ``workstation-xeon-e5-2680v3``    : Intel Xeon E5-2680 v3 (Haswell-EP, 12C/24T, AVX2, 4ch DDR4-2133)
   * Dynamic fallback for any other workstation or VM based on runtime inspection.
 """
 
@@ -319,7 +320,7 @@ SYSTEM_PROFILES: dict[str, HardwareProfile] = {
         notes="4 shared login nodes (384 GB RAM, no dedicated compute GPU).",
     ),
 
-    # ── User Laptop ──────────────────────────────────────────────────────
+    # ── User Laptop & Workstation ────────────────────────────────────────
     "laptop-ryzen7-pro-6850u": HardwareProfile(
         system_id="laptop-ryzen7-pro-6850u",
         display_name="Laptop (AMD Ryzen 7 PRO 6850U)",
@@ -335,6 +336,28 @@ SYSTEM_PROFILES: dict[str, HardwareProfile] = {
         memory_type="Dual-channel (128-bit) LPDDR5-6400 / DDR5-4800",
         cpu_mem_bw_gbs=102.4,     # 128-bit LPDDR5-6400 = 102.4 GB/s (DDR5-4800 = 76.8 GB/s)
         notes="8C/16T Zen 3+ mobile processor (102.4 GB/s LPDDR5-6400; 76.8 GB/s if DDR5-4800).",
+    ),
+    "workstation-xeon-e5-2680v3": HardwareProfile(
+        system_id="workstation-xeon-e5-2680v3",
+        display_name="Workstation (Intel Xeon E5-2680 v3)",
+        cpu_model="Intel Xeon E5-2680 v3 (Haswell-EP)",
+        cpu_sockets=1,
+        cpu_cores=12,
+        base_clock_ghz=2.5,
+        boost_clock_ghz=3.3,
+        isa="AVX2",
+        fp64_flops_per_cycle=16,  # 2x 256-bit FMA units/core (Ports 0 & 1)
+        fp32_flops_per_cycle=32,
+        ram_gb=80.0,
+        memory_type="Quad-channel (4ch) DDR4-2133",
+        cpu_mem_bw_gbs=68.0,      # Intel ARK max memory bandwidth: 68 GB/s (4 * 2.1333 GT/s * 8 B = 68.27 GB/s)
+        gpu_model="NVIDIA T400 (2GB)",
+        gpu_count=1,
+        gpu_fp64_gflops=34.2,     # 1/32 of FP32 on Turing TU117
+        gpu_fp32_gflops=1094.0,   # 1.094 TFLOP/s FP32 (384 CUDA cores)
+        gpu_mem_bw_gbs=80.0,      # 80 GB/s GDDR6 (64-bit)
+        gpu_vram_gb=2.0,
+        notes="12C/24T Haswell-EP (30 MB L3, 120 W TDP); Intel ARK theoretical peak: 480.0 GFLOP/s FP64 base (633.6 boost), 68 GB/s 4ch DDR4-2133.",
     ),
 }
 
@@ -523,10 +546,16 @@ def detect_system_profile(
     cluster = env.get("SLURM_CLUSTER_NAME", "").strip().lower()
     is_delftblue = ("delftblue" in host) or ("delftblue" in cluster)
 
-    # 2. User laptop: AMD Ryzen 7 PRO 6850U
+    # 2. User laptop & workstation: AMD Ryzen 7 PRO 6850U / Intel Xeon E5-2680 v3
     if "6850u" in brand_l:
         return _wrap(
             SYSTEM_PROFILES["laptop-ryzen7-pro-6850u"],
+            f"auto-detected CPU '{brand}'",
+        )
+
+    if "e5-2680 v3" in brand_l or "2680v3" in brand_l.replace(" ", ""):
+        return _wrap(
+            SYSTEM_PROFILES["workstation-xeon-e5-2680v3"],
             f"auto-detected CPU '{brand}'",
         )
 
@@ -927,10 +956,10 @@ def print_detected_system_banner(detected: DetectedSystem, n_cores: int | None =
 def print_system_catalog() -> None:
     """Print a reference table of all built-in DelftBlue and laptop hardware profiles."""
     print("\n" + "=" * 124)
-    print(" Built-in Roofline Hardware Profiles (DelftBlue Supercomputer & Local Laptop)")
+    print(" Built-in Roofline Hardware Profiles (DelftBlue Supercomputer & Local Systems)")
     print("=" * 124)
     header = (
-        f"{'System ID':<25} | {'CPU (Cores @ Base)':<34} | {'ISA':<7} | "
+        f"{'System ID':<26} | {'CPU (Cores @ Base)':<34} | {'ISA':<7} | "
         f"{'CPU FP64 (GF/s)':>15} | {'DRAM (GB/s)':>11} | {'GPU (1x FP32 GF/s / BW)'}"
     )
     print(header)
@@ -947,6 +976,8 @@ def print_system_catalog() -> None:
             cpu_short = f"2x EPYC 7402 ({cpu_short})"
         elif "6850U" in p.cpu_model:
             cpu_short = f"Ryzen 7 PRO 6850U ({cpu_short})"
+        elif "2680" in p.cpu_model:
+            cpu_short = f"Xeon E5-2680 v3 ({cpu_short})"
 
         gpu_col = (
             f"{p.gpu_model}: {p.gpu_fp32_gflops:.0f} GF/s, {p.gpu_mem_bw_gbs:.0f} GB/s"
@@ -954,7 +985,7 @@ def print_system_catalog() -> None:
             else "—"
         )
         print(
-            f"{sid:<25} | {cpu_short:<34} | {p.isa:<7} | "
+            f"{sid:<26} | {cpu_short:<34} | {p.isa:<7} | "
             f"{p.cpu_peak_fp64_gflops:>15.1f} | {p.cpu_mem_bw_gbs:>11.1f} | {gpu_col}"
         )
     print("=" * 124 + "\n")
