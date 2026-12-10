@@ -418,6 +418,7 @@ def setup_conda_env(
                     f"python={DEFAULT_PYTHON_VERSION}",
                     "pip",
                     "ffmpeg",
+                    "mpi4py>=3.1",
                 ],
                 env=env,
             )
@@ -485,6 +486,99 @@ def install_python_packages(
         run_cmd([*pip_base, "torch"], env=env)
 
 
+def find_mpi_launcher(target_python: Path) -> str | None:
+    """Locate an MPI launcher (mpiexec or mpirun), preferring the target env's bin dir."""
+    env_bin = target_python.parent
+    search_path = f"{env_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+    for candidate in ("mpiexec", "mpirun"):
+        found = shutil.which(candidate, path=search_path)
+        if found:
+            return found
+    return None
+
+
+def _has_importable_mpi4py(target_python: Path) -> bool:
+    env = os.environ.copy()
+    env["PATH"] = f"{target_python.parent}{os.pathsep}{env.get('PATH', '')}"
+    res = subprocess.run(
+        [str(target_python), "-c", "from mpi4py import MPI"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
+
+
+def install_mpi_packages(
+    target_python: Path,
+    *,
+    mode: str,
+    conda_exe: str | None = None,
+    env_name: str | None = None,
+    env_prefix: Path | None = None,
+    no_cache: bool = False,
+    env: dict[str, str] | None = None,
+) -> None:
+    """Ensure mpi4py and a working MPI runtime are installed in the target environment."""
+    if _has_importable_mpi4py(target_python) and find_mpi_launcher(target_python) is not None:
+        print("[OK] mpi4py and MPI launcher are already available.")
+        return
+
+    print_header("Installing MPI runtime and mpi4py")
+    if mode == "conda" and conda_exe:
+        target_flag = ["-p", str(env_prefix)] if env_prefix is not None else ["-n", env_name or DEFAULT_ENV_NAME]
+        run_cmd(
+            [conda_exe, "install", "-y", *target_flag, "-c", "conda-forge", "mpi4py>=3.1"],
+            env=env,
+        )
+        return
+
+    # venv / current mode: pip builds mpi4py against system mpicc
+    if not shutil.which("mpicc"):
+        print(
+            "[WARNING] 'mpicc' was not found on PATH. Installing mpi4py via pip requires a\n"
+            "          system MPI library (e.g. OpenMPI or MPICH) or using Conda mode\n"
+            "          (`python install.py --mode conda`), which bundles MPI via conda-forge."
+        )
+    pip_cmd = [str(target_python), "-m", "pip", "install"]
+    if no_cache:
+        pip_cmd.append("--no-cache-dir")
+    pip_cmd.append("mpi4py>=3.1")
+    run_cmd(pip_cmd, env=env)
+
+
+def check_mpi(target_python: Path) -> bool:
+    launcher = find_mpi_launcher(target_python)
+    if not launcher:
+        print(
+            "[WARNING] Neither 'mpiexec' nor 'mpirun' was found on PATH.\n"
+            "          Multi-rank MPI solvers require an MPI launcher."
+        )
+        return False
+
+    print(f"[OK] MPI launcher found at: {launcher}")
+    env = os.environ.copy()
+    env["PATH"] = f"{target_python.parent}{os.pathsep}{env.get('PATH', '')}"
+    smoke_code = (
+        "from mpi4py import MPI; "
+        "c = MPI.COMM_WORLD; "
+        "s = c.allreduce(c.Get_rank() + 1, op=MPI.SUM); "
+        "assert s == 3, f'Expected 3, got {s}'"
+    )
+    for extra in ([], ["--oversubscribe"]):
+        res = subprocess.run(
+            [launcher, *extra, "-n", "2", str(target_python), "-c", smoke_code],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            print("[OK] MPI 2-rank communication test passed")
+            return True
+    print(f"[WARNING] MPI 2-rank smoke test failed: {res.stderr.strip()}")
+    return False
+
+
 def check_ffmpeg(target_python: Path) -> None:
     env_bin = target_python.parent
     ffmpeg_path = shutil.which("ffmpeg", path=f"{env_bin}{os.pathsep}{os.environ.get('PATH', '')}")
@@ -511,6 +605,8 @@ import scipy
 import matplotlib
 import psutil
 import numba as nb
+import mpi4py
+from mpi4py import MPI
 
 expect_gpu_packages = bool(int(sys.argv[1]))
 expect_live_gpu = bool(int(sys.argv[2]))
@@ -521,6 +617,7 @@ print(f"SciPy      : {scipy.__version__}")
 print(f"Matplotlib : {matplotlib.__version__}")
 print(f"psutil     : {psutil.__version__}")
 print(f"Numba      : {nb.__version__}")
+print(f"mpi4py     : {mpi4py.__version__} ({MPI.Get_library_version().splitlines()[0].strip()})")
 
 # 1. Verify Numba CPU JIT
 @nb.njit
@@ -607,7 +704,8 @@ if expect_live_gpu and not (torch_live_ok and numba_live_ok):
         text=True,
     )
     check_ffmpeg(target_python)
-    return res.returncode == 0
+    mpi_ok = check_mpi(target_python)
+    return (res.returncode == 0) and mpi_ok
 
 
 def format_delftblue_sbatch_script(
@@ -897,12 +995,21 @@ def main(argv: list[str] | None = None) -> int:
         target_python = Path(sys.executable)
         print(f"Using current Python environment: {target_python}")
 
-    # 4. Install Python & GPU packages
+    # 4. Install Python, MPI & GPU packages
     install_python_packages(
         target_python,
         install_gpu=install_gpu,
         torch_cuda_tag=torch_cuda_tag,
         numba_cuda_extra=numba_cuda_extra,
+        no_cache=args.no_cache,
+        env=install_env,
+    )
+    install_mpi_packages(
+        target_python,
+        mode=mode,
+        conda_exe=conda_exe,
+        env_name=args.env_name,
+        env_prefix=env_prefix,
         no_cache=args.no_cache,
         env=install_env,
     )
@@ -963,6 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\nQuick test commands:")
     print("  python test.py -v")
+    print("  mpiexec -n 4 python main.py --processor cpu-mpi-even-full --n-bodies 200 --dt 0.05 --n-timesteps 50")
     print("  python main.py --processor gpu-pytorch-upper-triangle --n-bodies 200 --dt 0.05 --n-timesteps 50")
     print("  python main.py --processor gpu-numba --n-bodies 200 --dt 0.05 --n-timesteps 50")
 

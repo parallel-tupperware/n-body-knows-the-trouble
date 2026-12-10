@@ -7,13 +7,13 @@ Usage examples
 # 500 random bodies, serial CPU, 2000 steps, dt=0.05
 python main.py --processor cpu-serial --n-bodies 500 --dt 0.05 --n-timesteps 2000
 
-# Load initial conditions, parallel CPU on 4 cores, and render both full & initial extents
-python main.py --processor cpu-parallel --n-cores 4 \\
+# Load initial conditions, parallel MPI on 4 ranks, and render both full & initial extents
+mpiexec -n 4 python main.py --processor cpu-mpi-hilbert-symmetric \\
                --initial-condition ic.npy --dt 0.01 --n-timesteps 5000 \\
                --render density
 
 # GPU solver with discrete particle rendering
-python main.py --processor gpu --n-bodies 1000 --dt 0.02 --n-timesteps 3000 \\
+python main.py --processor gpu-pytorch-upper-triangle --n-bodies 1000 --dt 0.02 --n-timesteps 3000 \\
                --render discrete
 """
 
@@ -23,6 +23,7 @@ import sys
 
 from model_factory import ModelFactory
 from models.generic_model import DEFAULT_MG, DEFAULT_R0, DEFAULT_SIDE_LEN
+from models.cpu_mpi_base import DEFAULT_HILBERT_ORDER, DEFAULT_HILBERT_REBALANCE_EVERY
 from renderers import GenericRenderer
 
 
@@ -43,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--n-cores",
         type=int,
         default=None,
-        help="Number of CPU cores (required when processor is cpu-parallel).",
+        help="Optional CPU core count metadata for parallel runs.",
     )
     parser.add_argument(
         "--theta",
@@ -68,6 +69,21 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=8,
         help="CUDA block height (block y-dimension) for gpu-numba solver (default: 8).",
+    )
+    parser.add_argument(
+        "--hilbert-order",
+        type=int,
+        default=DEFAULT_HILBERT_ORDER,
+        help=f"2D Hilbert curve order for cpu-mpi-hilbert-* solvers (default: {DEFAULT_HILBERT_ORDER}).",
+    )
+    parser.add_argument(
+        "--hilbert-rebalance-every",
+        type=int,
+        default=DEFAULT_HILBERT_REBALANCE_EVERY,
+        help=(
+            "Recompute Hilbert curve domain decomposition every K timesteps "
+            f"(0 disables mid-run rebalancing; default: {DEFAULT_HILBERT_REBALANCE_EVERY})."
+        ),
     )
 
     # ── Initial conditions ───────────────────────────────────────────────
@@ -136,21 +152,47 @@ def build_parser() -> argparse.ArgumentParser:
 
 def validate_args(args: argparse.Namespace) -> None:
     """Extra cross-field validation that argparse can't express."""
-    if args.processor == "cpu-parallel" and args.n_cores is None:
-        sys.exit("Error: --n-cores is required when --processor is cpu-parallel.")
+    if args.n_cores is not None and args.n_cores < 1:
+        sys.exit("Error: --n-cores must be >= 1.")
 
 
-def main() -> None: 
+def _is_mpi_root(processor: str) -> bool:
+    """Return True if this process is MPI rank 0 (or not running under MPI)."""
+    in_mpi_env = any(
+        var in os.environ
+        for var in (
+            "OMPI_COMM_WORLD_SIZE",
+            "PMI_SIZE",
+            "PMI_FD",
+            "PMI_RANK",
+            "PMIX_SIZE",
+            "PMIX_RANK",
+            "MV2_COMM_WORLD_SIZE",
+            "HYDRA_CONTROL_FD",
+        )
+    )
+    if not processor.startswith("cpu-mpi-") and not in_mpi_env:
+        return True
+    try:
+        from mpi4py import MPI
+        return MPI.COMM_WORLD.Get_rank() == 0
+    except ImportError:
+        return True
+
+
+def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     validate_args(args)
 
+    is_root = _is_mpi_root(args.processor)
+
     # ── Build & run model ────────────────────────────────────────────────
     model = ModelFactory.from_args(args)
-    model.solve(save=True)
+    model.solve(save=is_root, verbose=is_root)
 
-    # ── Optional rendering ───────────────────────────────────────────────
-    if args.render is not None:
+    # ── Optional rendering (root rank only) ──────────────────────────────
+    if args.render is not None and is_root:
         base_name = (
             os.path.splitext(os.path.basename(model.file))[0]
             if model.file

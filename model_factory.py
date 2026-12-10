@@ -3,8 +3,10 @@ from models.cpu_serial_model import CPUSerialModel
 from models.cpu_serial_barnes_hutt_model import CPUSerialBarnesHuttModel
 from models.cpu_serial_fmm_model import CPUSerialFMMModel
 from models.cpu_numba_upper_triangle_model import CPUNumbaUpperTriangleModel
-from models.cpu_parallel_model import CPUParallelModel
-from models.gpu_model import GPUModel
+from models.cpu_mpi_even_full_model import CPUMPIEvenFullModel
+from models.cpu_mpi_even_symmetric_model import CPUMPIEvenSymmetricModel
+from models.cpu_mpi_hilbert_full_model import CPUMPIHilbertFullModel
+from models.cpu_mpi_hilbert_symmetric_model import CPUMPIHilbertSymmetricModel
 from models.gpu_pytorch_naive_model import GPUPyTorchNaiveModel
 from models.gpu_pytorch_upper_triangle_model import GPUPyTorchUpperTriangleModel
 from models.gpu_numba_model import GPUNumbaModel
@@ -16,8 +18,10 @@ class ModelFactory:
         "cpu-serial-barnes-hutt": CPUSerialBarnesHuttModel,
         "cpu-serial-fmm": CPUSerialFMMModel,
         "cpu-numba-upper-triangle": CPUNumbaUpperTriangleModel,
-        "cpu-parallel": CPUParallelModel,
-        "gpu": GPUModel,
+        "cpu-mpi-even-full": CPUMPIEvenFullModel,
+        "cpu-mpi-even-symmetric": CPUMPIEvenSymmetricModel,
+        "cpu-mpi-hilbert-full": CPUMPIHilbertFullModel,
+        "cpu-mpi-hilbert-symmetric": CPUMPIHilbertSymmetricModel,
         "gpu-pytorch-naive": GPUPyTorchNaiveModel,
         "gpu-pytorch-upper-triangle": GPUPyTorchUpperTriangleModel,
         "gpu-numba": GPUNumbaModel,
@@ -69,6 +73,11 @@ class ModelFactory:
             kwargs["theta"] = args.theta
         if args.processor == "cpu-serial-fmm" and getattr(args, "fmm_order", None) is not None:
             kwargs["order"] = args.fmm_order
+        if args.processor in ("cpu-mpi-hilbert-full", "cpu-mpi-hilbert-symmetric"):
+            if getattr(args, "hilbert_order", None) is not None:
+                kwargs["hilbert_order"] = args.hilbert_order
+            if getattr(args, "hilbert_rebalance_every", None) is not None:
+                kwargs["hilbert_rebalance_every"] = args.hilbert_rebalance_every
         if args.processor == "gpu-numba":
             if getattr(args, "n_tile_width", None) is not None:
                 kwargs["n_tile_width"] = args.n_tile_width

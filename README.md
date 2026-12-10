@@ -34,8 +34,15 @@ n-body-knows-the-trouble/
 │   ├── cpu_serial_model.py
 │   ├── cpu_serial_barnes_hutt_model.py
 │   ├── cpu_serial_fmm_model.py
-│   ├── cpu_parallel_model.py
-│   └── gpu_model.py
+│   ├── cpu_numba_upper_triangle_model.py
+│   ├── cpu_mpi_base.py
+│   ├── cpu_mpi_even_full_model.py
+│   ├── cpu_mpi_even_symmetric_model.py
+│   ├── cpu_mpi_hilbert_full_model.py
+│   ├── cpu_mpi_hilbert_symmetric_model.py
+│   ├── gpu_pytorch_naive_model.py
+│   ├── gpu_pytorch_upper_triangle_model.py
+│   └── gpu_numba_model.py
 ├── renderers.py         # GenericRenderer ABC + DiscreteRenderer / DensityRenderer (+ CLI)
 ├── bench.py             # Benchmarking & complexity scaling analysis tool
 ├── environment.yml      # Conda environment definition
@@ -66,14 +73,14 @@ n-body-knows-the-trouble/
 
 | Argument | Type | Default | Description |
 |---|---|---|---|
-| `--processor` | string | **Required** | Choice of back-end: `cpu-serial`, `cpu-serial-barnes-hutt`, `cpu-serial-fmm`, `cpu-parallel`, or `gpu`. |
+| `--processor` | string | **Required** | Choice of back-end: `cpu-serial`, `cpu-serial-barnes-hutt`, `cpu-serial-fmm`, `cpu-numba-upper-triangle`, `cpu-mpi-even-full`, `cpu-mpi-even-symmetric`, `cpu-mpi-hilbert-full`, `cpu-mpi-hilbert-symmetric`, `gpu-pytorch-naive`, `gpu-pytorch-upper-triangle`, or `gpu-numba`. |
 | `--theta` | float | `0.5` | Opening-angle threshold for Barnes-Hut / FMM solvers. |
 | `--fmm-order` | int | `5` | Multipole expansion order for `cpu-serial-fmm`. |
 | `--n-bodies` | int | None | Number of random particles to generate (mutually exclusive with `--initial-condition`). |
 | `--initial-condition` | path | None | Path to `.npy` file of shape `(N, 2)` with initial coordinates. |
 | `--dt` | float | **Required** | Integrator timestep $\Delta t$ (e.g. `0.05`). |
 | `--n-timesteps` | int | **Required** | Total integration steps $T$ (e.g. `1000`). |
-| `--n-cores` | int | None | Number of CPU cores (required if `--processor cpu-parallel`). |
+| `--n-cores` | int | None | Optional CPU core count metadata. |
 | `--render` | string | None | Optional renderer: `discrete` (scatter) or `density` (heatmap). |
 | `--render-extent` | string | `both` | Extents to render: `both` (2 videos), `full`, or `initial`. |
 
@@ -140,13 +147,13 @@ Video saved → renders/20261116_204010_e4f5a6b7_initial.mp4
 
 ## 4. How to Use the Benchmark Program (`bench.py`)
 
-`bench.py` analyzes how computational runtime and memory scale with particle count $N$ across all available solver back-ends (skipping unimplemented stubs) and verifies whether each model matches its predicted Big-O complexity ($O(N^2)$, $O(N \log N)$, or $O(N)$). It fits empirical power-law models $T(N) = a \cdot N^b$ and plots a 4-panel comparison graph.
+`bench.py` analyzes how computational runtime and memory scale with particle count $N$ across all available solver back-ends, fits a Roofline performance model for the detected hardware, and verifies whether each model matches its predicted Big-O complexity ($O(N^2)$, $O(N \log N)$, or $O(N)$). It fits empirical power-law models $T(N) = a \cdot N^b$ and plots comparison graphs.
 
 ### CLI Arguments
 
 | Argument | Type | Default | Description |
 |---|---|---|---|
-| `--processor` | strings | all registered | One or more solver back-ends (`cpu-serial`, `cpu-serial-barnes-hutt`, `cpu-serial-fmm`, `cpu-parallel`, `gpu`). |
+| `--processor` | strings | all registered | One or more solver back-ends or group aliases (`all`, `cpu-all`, `cpu-mpi-all`, `gpu-all`). |
 | `--theta` | float | `0.5` | Barnes-Hut / FMM opening-angle threshold. |
 | `--fmm-order` | int | `5` | Multipole expansion order for FMM. |
 | `--n-bodies` | ints | `200 400 600 800` | List of particle counts to benchmark. |
@@ -265,9 +272,6 @@ Video saved → renders/zoom.mp4
 
 ## 6. Guide for Group Members Implementing New Solvers
 
-To implement a new parallel CPU or GPU solver, open the corresponding file in `models/` and fill in the `_run_solver(self)` method in the respective class:
-
-- **Parallel CPU**: Edit `CPUParallelModel._run_solver` in [models/cpu_parallel_model.py](models/cpu_parallel_model.py) (e.g. using `multiprocessing`, `numba.prange`, or `joblib`).
-- **GPU**: Edit `GPUModel._run_solver` in [models/gpu_model.py](models/gpu_model.py) (e.g. using `CuPy`, PyCUDA, or Numba CUDA).
+To add a new CPU, MPI, or GPU solver, create a subclass of `GenericModel` in `models/`, implement `_run_solver(self)`, and register it in `ModelFactory.PROCESSOR_MAP` in `model_factory.py`.
 
 Because all subclasses inherit from `GenericModel`, initial condition generation, timing, memory monitoring, result saving, benchmarking, and video rendering will automatically work without any extra boilerplate!

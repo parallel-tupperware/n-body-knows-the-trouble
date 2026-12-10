@@ -7,8 +7,17 @@ from .cpu_serial_model import CPUSerialModel
 from .cpu_serial_barnes_hutt_model import CPUSerialBarnesHuttModel
 from .cpu_serial_fmm_model import CPUSerialFMMModel
 from .cpu_numba_upper_triangle_model import CPUNumbaUpperTriangleModel
-from .cpu_parallel_model import CPUParallelModel
-from .gpu_model import GPUModel
+from .cpu_mpi_base import (
+    CPUMPIBaseModel,
+    DEFAULT_HILBERT_ORDER,
+    DEFAULT_HILBERT_REBALANCE_EVERY,
+    hilbert_indices_2d,
+    partition_counts_and_displs,
+)
+from .cpu_mpi_even_full_model import CPUMPIEvenFullModel
+from .cpu_mpi_even_symmetric_model import CPUMPIEvenSymmetricModel
+from .cpu_mpi_hilbert_full_model import CPUMPIHilbertFullModel
+from .cpu_mpi_hilbert_symmetric_model import CPUMPIHilbertSymmetricModel
 from .gpu_pytorch_naive_model import GPUPyTorchNaiveModel
 from .gpu_pytorch_upper_triangle_model import GPUPyTorchUpperTriangleModel
 from .gpu_numba_model import GPUNumbaModel
@@ -18,12 +27,19 @@ __all__ = [
     "DEFAULT_MG",
     "DEFAULT_R0",
     "DEFAULT_SIDE_LEN",
+    "DEFAULT_HILBERT_ORDER",
+    "DEFAULT_HILBERT_REBALANCE_EVERY",
     "CPUSerialModel",
     "CPUSerialBarnesHuttModel",
     "CPUSerialFMMModel",
     "CPUNumbaUpperTriangleModel",
-    "CPUParallelModel",
-    "GPUModel",
+    "CPUMPIBaseModel",
+    "CPUMPIEvenFullModel",
+    "CPUMPIEvenSymmetricModel",
+    "CPUMPIHilbertFullModel",
+    "CPUMPIHilbertSymmetricModel",
+    "hilbert_indices_2d",
+    "partition_counts_and_displs",
     "GPUPyTorchNaiveModel",
     "GPUPyTorchUpperTriangleModel",
     "GPUNumbaModel",

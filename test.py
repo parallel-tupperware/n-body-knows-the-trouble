@@ -5,7 +5,7 @@ Comprehensive test suite for the N-Body Simulation Framework (n-body-knows-the-t
 Covers:
   - GenericModel utilities (initial conditions, save/load, metrics evaluation)
   - ModelFactory dispatch and CLI argument handling
-  - CPU solvers (serial, Barnes-Hut, FMM, Numba upper-triangle) and stubs
+  - CPU solvers (serial, Barnes-Hut, FMM, Numba upper-triangle, and MPI variants)
   - Physics & cross-solver numerical accuracy (two-body attraction, COM conservation, r0 cutoff)
   - GPU solvers (PyTorch naive, PyTorch upper-triangle, Numba CUDA) when CUDA is available
   - Renderers (extent calculations, DiscreteRenderer, DensityRenderer, MP4 export, CLI)
@@ -44,10 +44,14 @@ import bench
 import install
 import main as main_cli
 import renderers
+import roofline
 from model_factory import ModelFactory
 from models import (
+    CPUMPIEvenFullModel,
+    CPUMPIEvenSymmetricModel,
+    CPUMPIHilbertFullModel,
+    CPUMPIHilbertSymmetricModel,
     CPUNumbaUpperTriangleModel,
-    CPUParallelModel,
     CPUSerialBarnesHuttModel,
     CPUSerialFMMModel,
     CPUSerialModel,
@@ -55,10 +59,11 @@ from models import (
     DEFAULT_R0,
     DEFAULT_SIDE_LEN,
     GenericModel,
-    GPUModel,
     GPUNumbaModel,
     GPUPyTorchNaiveModel,
     GPUPyTorchUpperTriangleModel,
+    hilbert_indices_2d,
+    partition_counts_and_displs,
 )
 from renderers import DensityRenderer, DiscreteRenderer, GenericRenderer
 
@@ -103,10 +108,30 @@ def _has_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
+def _has_mpi4py() -> bool:
+    try:
+        from mpi4py import MPI  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _find_mpi_launcher() -> str | None:
+    env_bin = Path(sys.executable).resolve().parent
+    search_path = f"{env_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+    for candidate in ("mpiexec", "mpirun"):
+        found = shutil.which(candidate, path=search_path)
+        if found:
+            return found
+    return None
+
+
 HAS_NUMBA = _has_numba()
 HAS_TORCH_CUDA = _has_torch_cuda()
 HAS_NUMBA_CUDA = _has_numba_cuda()
 HAS_FFMPEG = _has_ffmpeg()
+HAS_MPI4PY = _has_mpi4py()
+MPI_LAUNCHER = _find_mpi_launcher()
 
 
 def _make_deterministic_positions(n: int = 16, seed: int = 42, side_len: float = 50.0) -> np.ndarray:
@@ -184,8 +209,10 @@ class TestGenericModelAndFactory(unittest.TestCase):
             "cpu-serial-barnes-hutt",
             "cpu-serial-fmm",
             "cpu-numba-upper-triangle",
-            "cpu-parallel",
-            "gpu",
+            "cpu-mpi-even-full",
+            "cpu-mpi-even-symmetric",
+            "cpu-mpi-hilbert-full",
+            "cpu-mpi-hilbert-symmetric",
             "gpu-pytorch-naive",
             "gpu-pytorch-upper-triangle",
             "gpu-numba",
@@ -217,6 +244,26 @@ class TestGenericModelAndFactory(unittest.TestCase):
         self.assertEqual(model.order, 4)
         self.assertEqual(model.mG, 0.25)
         self.assertEqual(model.r0, 0.1)
+
+        mpi_args = argparse.Namespace(
+            processor="cpu-mpi-hilbert-symmetric",
+            initial_condition=None,
+            n_bodies=10,
+            dt=0.05,
+            n_timesteps=4,
+            n_cores=4,
+            hilbert_order=12,
+            hilbert_rebalance_every=5,
+            mG=0.2,
+            r0=0.08,
+            side_len=80.0,
+        )
+        mpi_model = ModelFactory.from_args(mpi_args)
+        self.assertIsInstance(mpi_model, CPUMPIHilbertSymmetricModel)
+        self.assertEqual(mpi_model.hilbert_order, 12)
+        self.assertEqual(mpi_model.hilbert_rebalance_every, 5)
+        self.assertEqual(mpi_model.mG, 0.2)
+        self.assertEqual(mpi_model.r0, 0.08)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -295,12 +342,225 @@ class TestCPUSolversAndPhysics(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(nb_model.Pos)))
         np.testing.assert_allclose(nb_model.Pos, ref.Pos, rtol=1e-6, atol=1e-6)
 
-    def test_stub_models_raise_not_implemented(self):
-        pos = _make_deterministic_positions(6)
-        with self.assertRaises(NotImplementedError):
-            CPUParallelModel(pos.copy(), dt=0.05, n_timesteps=2, n_cores=2).solve(verbose=False)
-        with self.assertRaises(NotImplementedError):
-            GPUModel(pos.copy(), dt=0.05, n_timesteps=2).solve(verbose=False)
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  2b. MPI Solver & Hilbert Decomposition Tests
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestMPISolversAndHilbert(unittest.TestCase):
+    def test_hilbert_curve_bijection_and_locality(self):
+        # On a 16x16 grid (order=4), keys must form a bijection onto 0..255
+        # and consecutive points along the curve must have Manhattan distance 1.
+        order = 4
+        side = 1 << order
+        gx, gy = np.meshgrid(np.arange(side, dtype=float), np.arange(side, dtype=float))
+        pts = np.vstack([gx.ravel(), gy.ravel()])  # (2, 256)
+        keys = hilbert_indices_2d(pts, order=order)
+
+        self.assertEqual(keys.shape, (side * side,))
+        self.assertEqual(set(keys.tolist()), set(range(side * side)))
+
+        ordered = pts[:, np.argsort(keys)]
+        diffs = np.abs(np.diff(ordered, axis=1)).sum(axis=0)
+        np.testing.assert_allclose(diffs, 1.0)
+
+        # Degenerate identical points should return zeros without error
+        same = np.ones((2, 5)) * 7.0
+        np.testing.assert_array_equal(hilbert_indices_2d(same), np.zeros(5, dtype=np.uint64))
+
+    def test_partition_counts_and_displs(self):
+        counts, displs = partition_counts_and_displs(17, 4)
+        np.testing.assert_array_equal(counts, [5, 4, 4, 4])
+        np.testing.assert_array_equal(displs, [0, 5, 9, 13])
+
+        counts_small, displs_small = partition_counts_and_displs(2, 4)
+        np.testing.assert_array_equal(counts_small, [1, 1, 0, 0])
+        np.testing.assert_array_equal(displs_small, [0, 1, 2, 2])
+
+    @unittest.skipUnless(HAS_MPI4PY, "mpi4py is not installed")
+    def test_all_four_mpi_solvers_single_rank_match_serial(self):
+        pos = _make_deterministic_positions(21, seed=101)
+        ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=12, mG=0.3, r0=0.1)
+        ref.solve(save=False, verbose=False)
+
+        for cls in (
+            CPUMPIEvenFullModel,
+            CPUMPIEvenSymmetricModel,
+            CPUMPIHilbertFullModel,
+            CPUMPIHilbertSymmetricModel,
+        ):
+            with self.subTest(solver=cls.__name__):
+                model = cls(
+                    pos.copy(),
+                    dt=0.05,
+                    n_timesteps=12,
+                    mG=0.3,
+                    r0=0.1,
+                    hilbert_rebalance_every=4,
+                    tile_size=8,
+                )
+                traj = model.solve(save=False, verbose=False)
+                self.assertEqual(traj.shape, (2, 21, 13))
+                self.assertTrue(np.all(np.isfinite(traj)))
+                np.testing.assert_allclose(traj, ref.Pos, rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(model.Vel, ref.Vel, rtol=1e-10, atol=1e-10)
+
+    @unittest.skipUnless(HAS_MPI4PY and MPI_LAUNCHER is not None, "mpi4py and mpiexec/mpirun required")
+    def test_all_four_mpi_solvers_multi_rank_match_serial(self):
+        # Verify even (2, 4) and odd (3) rank counts, non-divisible N=17, and N<P (N=2, P=4)
+        script = r"""
+import sys
+import numpy as np
+from mpi4py import MPI
+from model_factory import ModelFactory
+from models import CPUSerialModel
+
+proc = sys.argv[1]
+n_bodies = int(sys.argv[2])
+n_steps = int(sys.argv[3])
+
+rng = np.random.default_rng(123)
+pos = rng.uniform(5.0, 45.0, size=(2, n_bodies))
+if n_bodies == 2:
+    pos = np.array([[-5.0, 5.0], [0.0, 0.0]])
+
+ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=n_steps, mG=0.5, r0=0.1)
+ref.solve(save=False, verbose=False)
+
+cls = ModelFactory.get_model_class(proc)
+model = cls(
+    pos.copy(),
+    dt=0.05,
+    n_timesteps=n_steps,
+    mG=0.5,
+    r0=0.1,
+    hilbert_rebalance_every=3,
+    tile_size=6,
+)
+model.solve(save=False, verbose=False)
+
+comm = MPI.COMM_WORLD
+assert model.metrics["mpi_ranks"] == comm.Get_size()
+np.testing.assert_allclose(model.Pos, ref.Pos, rtol=1e-10, atol=1e-10)
+np.testing.assert_allclose(model.Vel, ref.Vel, rtol=1e-10, atol=1e-10)
+"""
+        env = os.environ.copy()
+        env_bin = Path(sys.executable).resolve().parent
+        env["PATH"] = f"{env_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["PYTHONPATH"] = f"{REPO_DIR}{os.pathsep}{env.get('PYTHONPATH', '')}"
+
+        cases = [
+            ("cpu-mpi-even-full", 17, 8, 3),
+            ("cpu-mpi-even-symmetric", 17, 8, 3),
+            ("cpu-mpi-even-symmetric", 17, 8, 4),
+            ("cpu-mpi-hilbert-full", 17, 8, 4),
+            ("cpu-mpi-hilbert-symmetric", 17, 8, 4),
+            ("cpu-mpi-hilbert-symmetric", 17, 8, 3),
+            ("cpu-mpi-even-symmetric", 2, 6, 4),  # N < P edge case
+            ("cpu-mpi-hilbert-full", 2, 6, 4),    # N < P edge case
+        ]
+
+        for proc, n_bodies, n_steps, n_ranks in cases:
+            with self.subTest(proc=proc, n_bodies=n_bodies, n_ranks=n_ranks):
+                res = None
+                for extra in ([], ["--oversubscribe"]):
+                    res = subprocess.run(
+                        [
+                            MPI_LAUNCHER,
+                            *extra,
+                            "-n",
+                            str(n_ranks),
+                            sys.executable,
+                            "-c",
+                            script,
+                            proc,
+                            str(n_bodies),
+                            str(n_steps),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        break
+                    if "not enough slots" not in res.stderr.lower():
+                        break
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+    @unittest.skipUnless(HAS_MPI4PY and MPI_LAUNCHER is not None, "mpi4py and mpiexec/mpirun required")
+    def test_main_cli_and_bench_with_mpi_solvers(self):
+        env = os.environ.copy()
+        env_bin = Path(sys.executable).resolve().parent
+        env["PATH"] = f"{env_bin}{os.pathsep}{env.get('PATH', '')}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. main.py run under mpiexec should save exactly ONE .npy file (rank 0 only)
+            res = subprocess.run(
+                [
+                    MPI_LAUNCHER,
+                    "-n",
+                    "2",
+                    sys.executable,
+                    str(REPO_DIR / "main.py"),
+                    "--processor",
+                    "cpu-mpi-hilbert-symmetric",
+                    "--n-bodies",
+                    "14",
+                    "--dt",
+                    "0.05",
+                    "--n-timesteps",
+                    "5",
+                ],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            saved_npy = list(Path(tmp, "results").glob("*.npy"))
+            self.assertEqual(len(saved_npy), 1)
+            arr = np.load(saved_npy[0])
+            self.assertEqual(arr.shape, (2, 14, 6))
+
+            # 2. bench.py with cpu-mpi-all group alias launches MPI workers and saves CSV/plot
+            csv_out = os.path.join(tmp, "mpi_scaling.csv")
+            plot_out = os.path.join(tmp, "mpi_scaling.png")
+            res_bench = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_DIR / "bench.py"),
+                    "--processor",
+                    "cpu-mpi-all",
+                    "--n-cores",
+                    "2",
+                    "--n-bodies",
+                    "12",
+                    "24",
+                    "--n-timesteps",
+                    "3",
+                    "--repeats",
+                    "1",
+                    "--warmup",
+                    "0",
+                    "--output-data",
+                    csv_out,
+                    "--output-plot",
+                    plot_out,
+                ],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_bench.returncode, 0, msg=res_bench.stderr)
+            self.assertTrue(os.path.isfile(csv_out))
+            self.assertTrue(os.path.isfile(plot_out))
+            with open(csv_out, newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 8)  # 4 MPI processors x 2 N values
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -451,10 +711,11 @@ class TestRenderers(unittest.TestCase):
 # ═════════════════════════════════════════════════════════════════════════════
 
 class TestMainCLI(unittest.TestCase):
-    def test_validate_args_requires_n_cores_for_cpu_parallel(self):
+    def test_validate_args_rejects_invalid_n_cores(self):
         parser = main_cli.build_parser()
         args = parser.parse_args([
-            "--processor", "cpu-parallel",
+            "--processor", "cpu-serial",
+            "--n-cores", "0",
             "--n-bodies", "10",
             "--dt", "0.05",
             "--n-timesteps", "5",
@@ -535,17 +796,7 @@ class TestBenchmarkTool(unittest.TestCase):
         self.assertAlmostEqual(analysis["r2_theoretical"], 1.0, places=5)
         self.assertTrue(analysis["passed"])
 
-    def test_benchmark_skips_stub_and_runs_end_to_end(self):
-        parser = bench.build_parser()
-        args = parser.parse_args([
-            "--processor", "gpu",
-            "--n-bodies", "10", "20",
-            "--n-timesteps", "2",
-            "--repeats", "1",
-            "--warmup", "0",
-        ])
-        self.assertIsNone(bench.run_benchmark_for_processor("gpu", args))
-
+    def test_benchmark_runs_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             csv_out = os.path.join(tmp, "scaling.csv")
             plot_out = os.path.join(tmp, "scaling.png")
@@ -576,6 +827,13 @@ class TestBenchmarkTool(unittest.TestCase):
             self.assertEqual(len(rows), 4)  # 2 processors x 2 N values
             self.assertIn("device", rows[0])
             self.assertIn("peak_gpu_mem_mb", rows[0])
+            self.assertIn("system_id", rows[0])
+            self.assertIn("operational_intensity", rows[0])
+            self.assertIn("attained_gflops", rows[0])
+            self.assertIn("roofline_bound", rows[0])
+            roof_plot_out = os.path.join(tmp, "scaling_roofline.png")
+            self.assertTrue(os.path.isfile(roof_plot_out))
+            self.assertGreater(os.path.getsize(roof_plot_out), 0)
 
     def test_benchmark_processor_groups_and_separate_gpu_plot(self):
         self.assertEqual(
@@ -587,6 +845,15 @@ class TestBenchmarkTool(unittest.TestCase):
         self.assertIn("gpu-pytorch-upper-triangle", gpu_procs)
         self.assertIn("gpu-numba", gpu_procs)
         self.assertIn("cpu-numba-upper-triangle", bench.resolve_processors(["cpu-all"]))
+        self.assertEqual(
+            bench.resolve_processors(["cpu-mpi-all"]),
+            [
+                "cpu-mpi-even-full",
+                "cpu-mpi-even-symmetric",
+                "cpu-mpi-hilbert-full",
+                "cpu-mpi-hilbert-symmetric",
+            ],
+        )
         self.assertEqual(
             bench.derive_suffixed_plot_path("benchmarks/complexity_scaling.png", "gpu"),
             "benchmarks/complexity_scaling_gpu.png",
@@ -738,6 +1005,162 @@ class TestInstallerDelftBlue(unittest.TestCase):
         self.assertIn("unset CONDA_SHLVL", script)
         self.assertIn("etc/profile.d/conda.sh", script)
         self.assertIn('conda activate "/scratch/netid/conda_envs/nbody"', script)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  8. Roofline Hardware Auto-Detection & Performance Model Tests
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestRooflineModel(unittest.TestCase):
+    def test_all_delftblue_nodes_and_ryzen_6850u_profiles_exist(self):
+        expected_ids = {
+            "delftblue-compute-p1",
+            "delftblue-compute-p2",
+            "delftblue-memory-a",
+            "delftblue-memory-b",
+            "delftblue-gpu-v100",
+            "delftblue-gpu-a100",
+            "delftblue-gpu-a100-small",
+            "delftblue-visual",
+            "delftblue-login",
+            "laptop-ryzen7-pro-6850u",
+        }
+        self.assertEqual(set(roofline.SYSTEM_PROFILES.keys()), expected_ids)
+
+        # Spot-check architectural formulas
+        p1 = roofline.SYSTEM_PROFILES["delftblue-compute-p1"]
+        self.assertAlmostEqual(p1.cpu_peak_fp64_gflops, 48 * 3.0 * 32)
+        self.assertAlmostEqual(p1.cpu_mem_bw_gbs, 281.6)
+
+        p2 = roofline.SYSTEM_PROFILES["delftblue-compute-p2"]
+        self.assertAlmostEqual(p2.cpu_peak_fp64_gflops, 64 * 2.1 * 32)
+        self.assertAlmostEqual(p2.cpu_mem_bw_gbs, 614.4)
+
+        lap = roofline.SYSTEM_PROFILES["laptop-ryzen7-pro-6850u"]
+        self.assertAlmostEqual(lap.cpu_peak_fp64_gflops, 8 * 2.7 * 16)
+        self.assertAlmostEqual(lap.cpu_per_core_fp64_gflops, 43.2)
+
+    def test_auto_detection_of_every_delftblue_node_and_laptop(self):
+        # 1. Laptop Ryzen 7 PRO 6850U
+        det_lap = roofline.detect_system_profile(
+            cpu_brand="AMD Ryzen 7 PRO 6850U with Radeon Graphics",
+            physical_cores=8,
+            total_ram_gb=16.0,
+            gpu_name="",
+            hostname="my-laptop",
+            environ={},
+        )
+        self.assertEqual(det_lap.profile.system_id, "laptop-ryzen7-pro-6850u")
+        self.assertEqual(det_lap.active_cpu_cores, 8)
+
+        # 2. DelftBlue compute-p1 vs memory-a vs memory-b (distinguished by RAM)
+        for ram, expected in (
+            (192.0, "delftblue-compute-p1"),
+            (768.0, "delftblue-memory-a"),
+            (1536.0, "delftblue-memory-b"),
+        ):
+            det = roofline.detect_system_profile(
+                cpu_brand="Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz",
+                physical_cores=48,
+                total_ram_gb=ram,
+                gpu_name="",
+                hostname="node001.delftblue.tudelft.nl",
+                environ={"SLURM_CPUS_ON_NODE": "12"},
+            )
+            self.assertEqual(det.profile.system_id, expected)
+            self.assertEqual(det.active_cpu_cores, 12)
+
+        # 3. DelftBlue compute-p2
+        det_p2 = roofline.detect_system_profile(
+            cpu_brand="Intel(R) Xeon(R) Gold 6448Y",
+            physical_cores=64,
+            total_ram_gb=256.0,
+            gpu_name="",
+            hostname="node250.delftblue.tudelft.nl",
+            environ={},
+        )
+        self.assertEqual(det_p2.profile.system_id, "delftblue-compute-p2")
+
+        # 4. DelftBlue gpu-v100
+        det_v100 = roofline.detect_system_profile(
+            cpu_brand="AMD EPYC 7402 24-Core Processor",
+            physical_cores=48,
+            total_ram_gb=256.0,
+            gpu_name="Tesla V100S-PCIE-32GB",
+            hostname="gpu01.delftblue.tudelft.nl",
+            environ={"SLURM_JOB_PARTITION": "gpu-v100"},
+        )
+        self.assertEqual(det_v100.profile.system_id, "delftblue-gpu-v100")
+
+        # 5. DelftBlue gpu-a100 and gpu-a100-small (MIG)
+        det_a100 = roofline.detect_system_profile(
+            cpu_brand="Intel(R) Xeon(R) Gold 6448Y",
+            physical_cores=64,
+            total_ram_gb=512.0,
+            gpu_name="NVIDIA A100 80GB PCIe",
+            hostname="gpu11.delftblue.tudelft.nl",
+            environ={"SLURM_JOB_PARTITION": "gpu-a100"},
+        )
+        self.assertEqual(det_a100.profile.system_id, "delftblue-gpu-a100")
+
+        det_mig = roofline.detect_system_profile(
+            cpu_brand="Intel(R) Xeon(R) Gold 6448Y",
+            physical_cores=64,
+            total_ram_gb=512.0,
+            gpu_name="NVIDIA A100 80GB PCIe MIG 1g.10gb",
+            hostname="gpu12.delftblue.tudelft.nl",
+            environ={},
+        )
+        self.assertEqual(det_mig.profile.system_id, "delftblue-gpu-a100-small")
+
+        # 6. DelftBlue visual & login nodes (both use Xeon Gold 6226R)
+        det_vis = roofline.detect_system_profile(
+            cpu_brand="Intel(R) Xeon(R) Gold 6226R CPU @ 2.90GHz",
+            physical_cores=32,
+            total_ram_gb=192.0,
+            gpu_name="Quadro RTX 4000",
+            hostname="visual01.delftblue.tudelft.nl",
+            environ={},
+        )
+        self.assertEqual(det_vis.profile.system_id, "delftblue-visual")
+
+        det_login = roofline.detect_system_profile(
+            cpu_brand="Intel(R) Xeon(R) Gold 6226R CPU @ 2.90GHz",
+            physical_cores=32,
+            total_ram_gb=384.0,
+            gpu_name="",
+            hostname="login01.delftblue.tudelft.nl",
+            environ={},
+        )
+        self.assertEqual(det_login.profile.system_id, "delftblue-login")
+
+    def test_roofline_work_traffic_and_cli_list_systems(self):
+        # Symmetric MPI solver must execute ~half the FLOPs of Full MPI solver
+        w_full = roofline.estimate_solver_work_and_traffic(
+            "cpu-mpi-even-full", n_bodies=500, n_timesteps=20, mpi_ranks=4
+        )
+        w_sym = roofline.estimate_solver_work_and_traffic(
+            "cpu-mpi-even-symmetric", n_bodies=500, n_timesteps=20, mpi_ranks=4
+        )
+        w_hilb = roofline.estimate_solver_work_and_traffic(
+            "cpu-mpi-hilbert-full", n_bodies=500, n_timesteps=20, mpi_ranks=4
+        )
+        self.assertLess(w_sym["total_flops"], 0.65 * w_full["total_flops"])
+        self.assertGreater(
+            w_hilb["operational_intensity"], w_full["operational_intensity"]
+        )
+
+        # CLI --list-systems exits 0 and lists all DelftBlue & laptop profiles
+        res = subprocess.run(
+            [sys.executable, str(REPO_DIR / "bench.py"), "--list-systems"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("delftblue-compute-p1", res.stdout)
+        self.assertIn("delftblue-gpu-a100", res.stdout)
+        self.assertIn("laptop-ryzen7-pro-6850u", res.stdout)
 
 
 if __name__ == "__main__":

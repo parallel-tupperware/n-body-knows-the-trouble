@@ -3,7 +3,7 @@
 N-body simulation scaling benchmark and Big-O complexity verification tool.
 
 Runs scaling benchmarks across all available CPU and GPU models (skipping
-unimplemented stubs or unavailable hardware backends), verifies whether each
+unavailable hardware backends), verifies whether each
 solver empirically matches its predicted Big-O complexity (e.g. O(N^2),
 O(N log N), O(N)), and saves:
   - Combined multi-panel scaling plot (CPU + GPU)
@@ -27,7 +27,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")  # Non-interactive backend for headless environments
@@ -35,6 +41,17 @@ import matplotlib.pyplot as plt
 
 from model_factory import ModelFactory
 from models.generic_model import DEFAULT_MG, DEFAULT_R0, DEFAULT_SIDE_LEN
+from models.cpu_mpi_base import DEFAULT_HILBERT_ORDER, DEFAULT_HILBERT_REBALANCE_EVERY
+from roofline import (
+    DetectedSystem,
+    SYSTEM_PROFILES,
+    detect_system_profile,
+    enrich_entry_with_roofline,
+    plot_roofline_results,
+    print_detected_system_banner,
+    print_roofline_summary,
+    print_system_catalog,
+)
 
 
 DEFAULT_N_BODIES = [200, 400, 600, 800, 1200, 1600, 2000]
@@ -53,6 +70,9 @@ MIN_THEORY_R2 = 0.85
 CPU_PROCESSORS = [
     p for p in ModelFactory.available_processors() if p.startswith("cpu")
 ]
+MPI_PROCESSORS = [
+    p for p in ModelFactory.available_processors() if p.startswith("cpu-mpi-")
+]
 GPU_PROCESSORS = [
     p for p in ModelFactory.available_processors() if p.startswith("gpu")
 ]
@@ -62,8 +82,10 @@ PALETTE: dict[str, tuple[str, str]] = {
     "cpu-serial-barnes-hutt": ("#2980b9", "s"),
     "cpu-serial-fmm": ("#27ae60", "^"),
     "cpu-numba-upper-triangle": ("#16a085", "P"),
-    "cpu-parallel": ("#8e44ad", "D"),
-    "gpu": ("#d35400", "v"),
+    "cpu-mpi-even-full": ("#1f77b4", "o"),
+    "cpu-mpi-even-symmetric": ("#17becf", "s"),
+    "cpu-mpi-hilbert-full": ("#9467bd", "^"),
+    "cpu-mpi-hilbert-symmetric": ("#e377c2", "v"),
     "gpu-pytorch-naive": ("#c0392b", "X"),
     "gpu-pytorch-upper-triangle": ("#e67e22", "*"),
     "gpu-numba": ("#2c3e50", "h"),
@@ -75,10 +97,59 @@ def is_gpu_processor(processor: str) -> bool:
     return processor.startswith("gpu")
 
 
+def is_mpi_processor(processor: str) -> bool:
+    """Return True if *processor* is an mpi4py distributed CPU solver."""
+    return processor.startswith("cpu-mpi-")
+
+
+def _mpi_env_rank_size() -> tuple[int, int] | None:
+    """
+    Return ``(rank, size)`` if running inside a multi-rank MPI launcher,
+    or ``None`` if running as a normal standalone process.
+    """
+    mpi_size_vars = (
+        "OMPI_COMM_WORLD_SIZE",
+        "PMI_SIZE",
+        "PMIX_SIZE",
+        "MV2_COMM_WORLD_SIZE",
+        "MPI_LOCALNRANKS",
+        "SLURM_NTASKS",
+    )
+    mpi_presence_vars = ("PMI_FD", "PMI_RANK", "OMPI_COMM_WORLD_RANK", "PMIX_RANK", "HYDRA_CONTROL_FD")
+    detected_size = 0
+    for var in mpi_size_vars:
+        val = os.environ.get(var)
+        if val and val.isdigit():
+            detected_size = max(detected_size, int(val))
+    has_mpi_env = detected_size > 1 or any(var in os.environ for var in mpi_presence_vars)
+    if not has_mpi_env:
+        return None
+    try:
+        from mpi4py import MPI
+        comm = MPI.COMM_WORLD
+        size = comm.Get_size()
+        if size > 1:
+            return comm.Get_rank(), size
+        return None
+    except ImportError:
+        return None
+
+
+def _find_mpi_launcher() -> str | None:
+    """Locate ``mpiexec`` or ``mpirun``, preferring the current Python env's bin dir."""
+    env_bin = Path(sys.executable).resolve().parent
+    search_path = f"{env_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+    for candidate in ("mpiexec", "mpirun"):
+        found = shutil.which(candidate, path=search_path)
+        if found:
+            return found
+    return None
+
+
 def resolve_processors(requested: list[str]) -> list[str]:
     """
-    Expand convenience group aliases ('all', 'cpu-all', 'gpu-all') into an
-    ordered, deduplicated list of registered processor identifiers.
+    Expand convenience group aliases ('all', 'cpu-all', 'cpu-mpi-all', 'gpu-all')
+    into an ordered, deduplicated list of registered processor identifiers.
     """
     all_procs = ModelFactory.available_processors()
     resolved: list[str] = []
@@ -87,6 +158,8 @@ def resolve_processors(requested: list[str]) -> list[str]:
             candidates = all_procs
         elif item == "cpu-all":
             candidates = CPU_PROCESSORS
+        elif item == "cpu-mpi-all":
+            candidates = MPI_PROCESSORS
         elif item == "gpu-all":
             candidates = GPU_PROCESSORS
         else:
@@ -107,7 +180,7 @@ def derive_suffixed_plot_path(base_plot_path: str, suffix: str) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     all_procs = ModelFactory.available_processors()
-    choices = [*all_procs, "all", "cpu-all", "gpu-all"]
+    choices = [*all_procs, "all", "cpu-all", "cpu-mpi-all", "gpu-all"]
     parser = argparse.ArgumentParser(
         description="Benchmark all available CPU and GPU N-body models and verify predicted Big-O scaling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -118,7 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=choices,
         default=["all"],
         help=(
-            "Processor solver back-end(s) or group aliases ('all', 'cpu-all', 'gpu-all') "
+            "Processor solver back-end(s) or group aliases ('all', 'cpu-all', 'cpu-mpi-all', 'gpu-all') "
             f"to benchmark (default: all registered {all_procs})."
         ),
     )
@@ -126,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--n-cores",
         type=int,
         default=4,
-        help="Number of CPU cores when benchmarking cpu-parallel (default: 4).",
+        help="Number of CPU cores / MPI ranks when benchmarking parallel or MPI solvers (default: 4).",
     )
     parser.add_argument(
         "--theta",
@@ -151,6 +224,21 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_BLOCK_HEIGHT,
         help=f"CUDA block height (block y-dimension) for gpu-numba solver (default: {DEFAULT_BLOCK_HEIGHT}).",
+    )
+    parser.add_argument(
+        "--hilbert-order",
+        type=int,
+        default=DEFAULT_HILBERT_ORDER,
+        help=f"2D Hilbert curve order for cpu-mpi-hilbert-* solvers (default: {DEFAULT_HILBERT_ORDER}).",
+    )
+    parser.add_argument(
+        "--hilbert-rebalance-every",
+        type=int,
+        default=DEFAULT_HILBERT_REBALANCE_EVERY,
+        help=(
+            "Recompute Hilbert curve decomposition every K timesteps "
+            f"(0 disables mid-run rebalancing; default: {DEFAULT_HILBERT_REBALANCE_EVERY})."
+        ),
     )
     parser.add_argument(
         "--mG",
@@ -233,11 +321,58 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--output-mpi-plot",
+        type=str,
+        default=None,
+        help=(
+            "Path for the separate MPI-only benchmark plot when MPI and non-MPI solvers run "
+            "(default: <output-plot-stem>_mpi.png, e.g. benchmarks/complexity_scaling_mpi.png)."
+        ),
+    )
+    parser.add_argument(
+        "--output-roofline-plot",
+        type=str,
+        default=None,
+        help=(
+            "Path for the Roofline model plot "
+            "(default: <output-plot-stem>_roofline.png, e.g. benchmarks/complexity_scaling_roofline.png)."
+        ),
+    )
+    parser.add_argument(
+        "--system",
+        type=str,
+        choices=["auto", *SYSTEM_PROFILES.keys()],
+        default="auto",
+        help=(
+            "Hardware profile for the Roofline model (default: 'auto' — automatically recognizes "
+            "all DelftBlue supercomputer node types and AMD Ryzen 7 PRO 6850U laptop)."
+        ),
+    )
+    parser.add_argument(
+        "--list-systems",
+        action="store_true",
+        help="Print all built-in Roofline hardware profiles (DelftBlue nodes & laptop) and exit.",
+    )
+    parser.add_argument(
+        "--roofline-peak-gflops",
+        type=float,
+        default=None,
+        help="Optional override for CPU FP64 peak compute ceiling (GFLOP/s).",
+    )
+    parser.add_argument(
+        "--roofline-bw-gbs",
+        type=float,
+        default=None,
+        help="Optional override for CPU DRAM memory bandwidth ceiling (GB/s).",
+    )
+    parser.add_argument(
         "--output-data",
         type=str,
         default="benchmarks/scaling_data.csv",
         help="Path where CSV benchmark results will be saved (default: benchmarks/scaling_data.csv).",
     )
+    parser.add_argument("--_mpi-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--_mpi-worker-out", type=str, default=None, help=argparse.SUPPRESS)
     return parser
 
 
@@ -256,6 +391,10 @@ def _make_model(processor: str, n_bodies: int, args: argparse.Namespace):
         side_len=args.side_len,
         n_tile_width=args.n_tile_width,
         n_block_height=args.n_block_height,
+        hilbert_order=getattr(args, "hilbert_order", DEFAULT_HILBERT_ORDER),
+        hilbert_rebalance_every=getattr(
+            args, "hilbert_rebalance_every", DEFAULT_HILBERT_REBALANCE_EVERY
+        ),
     )
     return ModelFactory.from_args(model_args)
 
@@ -334,15 +473,83 @@ def _evaluate_once(processor: str, n_bodies: int, args: argparse.Namespace) -> d
     return stats
 
 
-def run_benchmark_for_processor(processor: str, args: argparse.Namespace) -> list[dict] | None:
+def _print_processor_header(
+    processor: str,
+    device_label: str,
+    expected_big_o: str,
+    n_list: list[int],
+    args: argparse.Namespace,
+    *,
+    mpi_ranks: int | None = None,
+) -> str:
+    gpu = is_gpu_processor(processor)
+    print("\n" + "=" * 96)
+    print(f" Starting N-Body Scaling Benchmark  [{processor}] ({device_label}, Predicted: {expected_big_o})")
+    print(f" Particle counts (N) : {n_list}")
+    print(f" Timesteps (T)       : {args.n_timesteps} (dt = {args.dt})")
+    if mpi_ranks is not None:
+        print(f" MPI ranks           : {mpi_ranks}")
+    if processor in ("cpu-serial-barnes-hutt", "cpu-serial-fmm"):
+        print(f" Opening angle theta : {args.theta}")
+    if processor == "cpu-serial-fmm":
+        print(f" FMM expansion order : {args.fmm_order}")
+    if processor in ("cpu-mpi-hilbert-full", "cpu-mpi-hilbert-symmetric"):
+        print(
+            f" Hilbert settings    : order={args.hilbert_order}, "
+            f"rebalance_every={args.hilbert_rebalance_every}"
+        )
+    if processor == "gpu-numba":
+        print(f" CUDA tile / block   : tile_width={args.n_tile_width}, block_height={args.n_block_height}")
+    print(f" Repetitions per N   : {args.repeats} (warmup = {args.warmup})")
+    print("=" * 96 + "\n")
+
+    mem_col = "GPU VRAM (MB)" if gpu else "Peak Heap (MB)"
+    header = (
+        f"{'N':>6} | {'Wall Time (s)':>14} | {'Std (s)':>9} | "
+        f"{'Time/Step (ms)':>14} | {mem_col:>14} | {'Pairs/s (M)':>12} | "
+        f"{'GFLOP/s':>9} | {'Op.Int.':>8}"
+    )
+    print(header)
+    print("─" * len(header))
+    return header
+
+
+def _print_result_row(entry: dict, gpu: bool) -> None:
+    mem_val = entry["peak_gpu_mem_mb"] if gpu else entry["peak_heap_mb"]
+    gflops_val = float(entry.get("attained_gflops", 0.0))
+    oi_val = float(entry.get("operational_intensity", 0.0))
+    print(
+        f"{entry['n_bodies']:6d} | "
+        f"{entry['wall_mean_s']:14.4f} | "
+        f"{entry['wall_std_s']:9.4f} | "
+        f"{entry['step_time_mean_ms']:14.3f} | "
+        f"{mem_val:14.2f} | "
+        f"{entry['pairs_per_s_m_mean']:12.2f} | "
+        f"{gflops_val:9.3f} | "
+        f"{oi_val:8.2f}"
+    )
+
+
+def _run_benchmark_in_process(
+    processor: str,
+    args: argparse.Namespace,
+    *,
+    quiet: bool = False,
+    detected: DetectedSystem | None = None,
+) -> tuple[list[dict] | None, str | None, int | None]:
     """
-    Execute the benchmark suite for a single processor across all requested N.
-    Returns None if the processor is an unimplemented stub or unavailable.
+    Execute the benchmark suite for a single processor in the current process
+    (or active MPI communicator). Returns ``(results, skip_reason, mpi_ranks)``.
     """
     model_cls = ModelFactory.get_model_class(processor)
     expected_big_o = getattr(model_cls, "EXPECTED_COMPLEXITY", "O(N^2)")
     gpu = is_gpu_processor(processor)
+    mpi = is_mpi_processor(processor)
     n_list = args.gpu_n_bodies if (gpu and args.gpu_n_bodies is not None) else args.n_bodies
+
+    mpi_info = _mpi_env_rank_size() if mpi else None
+    is_root = (mpi_info is None) or (mpi_info[0] == 0)
+    mpi_ranks = mpi_info[1] if mpi_info is not None else (1 if mpi else None)
 
     # Quick probe to verify the solver is implemented & required hardware/libs exist
     try:
@@ -360,36 +567,28 @@ def run_benchmark_for_processor(processor: str, args: argparse.Namespace) -> lis
             side_len=args.side_len,
             n_tile_width=args.n_tile_width,
             n_block_height=args.n_block_height,
+            hilbert_order=getattr(args, "hilbert_order", DEFAULT_HILBERT_ORDER),
+            hilbert_rebalance_every=getattr(
+                args, "hilbert_rebalance_every", DEFAULT_HILBERT_REBALANCE_EVERY
+            ),
         )
-        ModelFactory.from_args(probe_args).evaluate(save=False, verbose=False)
+        probe_stats = ModelFactory.from_args(probe_args).evaluate(save=False, verbose=False)
+        if mpi and "mpi_ranks" in probe_stats:
+            mpi_ranks = int(probe_stats["mpi_ranks"])
         if gpu:
             _gpu_sync_and_reset_memory(processor)
     except Exception as exc:
-        print(f"\n[SKIPPED] {processor} ({model_cls.__name__}): {exc}")
-        return None
+        if not quiet and is_root:
+            print(f"\n[SKIPPED] {processor} ({model_cls.__name__}): {exc}")
+        return None, str(exc), mpi_ranks
 
     device_label = "GPU" if gpu else "CPU"
     results: list[dict] = []
-    print("\n" + "=" * 96)
-    print(f" Starting N-Body Scaling Benchmark  [{processor}] ({device_label}, Predicted: {expected_big_o})")
-    print(f" Particle counts (N) : {n_list}")
-    print(f" Timesteps (T)       : {args.n_timesteps} (dt = {args.dt})")
-    if processor in ("cpu-serial-barnes-hutt", "cpu-serial-fmm"):
-        print(f" Opening angle theta : {args.theta}")
-    if processor == "cpu-serial-fmm":
-        print(f" FMM expansion order : {args.fmm_order}")
-    if processor == "gpu-numba":
-        print(f" CUDA tile / block   : tile_width={args.n_tile_width}, block_height={args.n_block_height}")
-    print(f" Repetitions per N   : {args.repeats} (warmup = {args.warmup})")
-    print("=" * 96 + "\n")
-
-    mem_col = "GPU VRAM (MB)" if gpu else "Peak Heap (MB)"
-    header = (
-        f"{'N':>6} | {'Wall Time (s)':>14} | {'Std (s)':>9} | "
-        f"{'Time/Step (ms)':>14} | {mem_col:>14} | {'Pairs/s (M)':>12} | {'Body-Steps/s':>14}"
-    )
-    print(header)
-    print("─" * len(header))
+    header = ""
+    if not quiet and is_root:
+        header = _print_processor_header(
+            processor, device_label, expected_big_o, n_list, args, mpi_ranks=mpi_ranks
+        )
 
     for N in n_list:
         try:
@@ -421,7 +620,8 @@ def run_benchmark_for_processor(processor: str, args: argparse.Namespace) -> lis
                 )
         except Exception as exc:
             if gpu and _is_cuda_oom(exc):
-                print(f"{N:6d} | [OOM] Stopping {processor} sweep: GPU memory exhausted.")
+                if not quiet and is_root:
+                    print(f"{N:6d} | [OOM] Stopping {processor} sweep: GPU memory exhausted.")
                 _gpu_sync_and_reset_memory(processor)
                 break
             raise
@@ -443,22 +643,192 @@ def run_benchmark_for_processor(processor: str, args: argparse.Namespace) -> lis
             "pairs_per_s_m_std": float(np.std(pairs_m_rates)),
             "body_steps_per_s_mean": float(np.mean(body_steps_rates)),
             "body_steps_per_s_std": float(np.std(body_steps_rates)),
+            "mpi_ranks": int(mpi_ranks) if mpi_ranks is not None else 1,
         }
+        active_sys = detected or _resolve_detected_system(args)
+        enrich_entry_with_roofline(
+            entry,
+            active_sys,
+            n_timesteps=args.n_timesteps,
+            n_cores=args.n_cores,
+            mpi_ranks=mpi_ranks,
+            theta=args.theta,
+            fmm_order=args.fmm_order,
+            gpu_tile_width=args.n_tile_width,
+        )
         results.append(entry)
 
-        mem_val = entry["peak_gpu_mem_mb"] if gpu else entry["peak_heap_mb"]
-        print(
-            f"{entry['n_bodies']:6d} | "
-            f"{entry['wall_mean_s']:14.4f} | "
-            f"{entry['wall_std_s']:9.4f} | "
-            f"{entry['step_time_mean_ms']:14.3f} | "
-            f"{mem_val:14.2f} | "
-            f"{entry['pairs_per_s_m_mean']:12.2f} | "
-            f"{entry['body_steps_per_s_mean']:14.1f}"
-        )
+        if not quiet and is_root:
+            _print_result_row(entry, gpu)
 
-    print("─" * len(header) + "\n")
-    return results if results else None
+    if not quiet and is_root:
+        print("─" * len(header) + "\n")
+    return (results if results else None), None, mpi_ranks
+
+
+def _run_mpi_worker(processor: str, args: argparse.Namespace) -> None:
+    """Internal MPI worker entry point launched via mpiexec/mpirun by bench.py."""
+    results, skip_reason, mpi_ranks = _run_benchmark_in_process(
+        processor, args, quiet=True
+    )
+    is_root = True
+    try:
+        from mpi4py import MPI
+        comm = MPI.COMM_WORLD
+        is_root = comm.Get_rank() == 0
+        if mpi_ranks is None:
+            mpi_ranks = comm.Get_size()
+    except ImportError:
+        pass
+    if is_root and args._mpi_worker_out:
+        payload = {
+            "status": "ok" if results is not None else "skipped",
+            "results": results,
+            "error": skip_reason,
+            "mpi_ranks": mpi_ranks,
+        }
+        with open(args._mpi_worker_out, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+
+
+def _resolve_detected_system(args: argparse.Namespace) -> DetectedSystem:
+    return detect_system_profile(
+        override=getattr(args, "system", "auto"),
+        peak_cpu_fp64_gflops_override=getattr(args, "roofline_peak_gflops", None),
+        peak_cpu_bw_gbs_override=getattr(args, "roofline_bw_gbs", None),
+    )
+
+
+def _run_mpi_benchmark_subprocess(
+    processor: str,
+    args: argparse.Namespace,
+    launcher: str,
+    *,
+    detected: DetectedSystem | None = None,
+) -> list[dict] | None:
+    """Launch an MPI benchmark worker under mpiexec/mpirun for multi-rank timing."""
+    model_cls = ModelFactory.get_model_class(processor)
+    expected_big_o = getattr(model_cls, "EXPECTED_COMPLEXITY", "O(N^2)")
+    n_ranks = max(1, int(args.n_cores or 1))
+
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+        out_path = tmp.name
+
+    base_worker_args = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--_mpi-worker",
+        "--_mpi-worker-out",
+        out_path,
+        "--processor",
+        processor,
+        "--n-cores",
+        str(n_ranks),
+        "--n-bodies",
+        *[str(n) for n in args.n_bodies],
+        "--n-timesteps",
+        str(args.n_timesteps),
+        "--dt",
+        str(args.dt),
+        "--mG",
+        str(args.mG),
+        "--r0",
+        str(args.r0),
+        "--side-len",
+        str(args.side_len),
+        "--repeats",
+        str(args.repeats),
+        "--warmup",
+        str(args.warmup),
+        "--hilbert-order",
+        str(getattr(args, "hilbert_order", DEFAULT_HILBERT_ORDER)),
+        "--hilbert-rebalance-every",
+        str(getattr(args, "hilbert_rebalance_every", DEFAULT_HILBERT_REBALANCE_EVERY)),
+    ]
+
+    env = os.environ.copy()
+    env_bin = Path(sys.executable).resolve().parent
+    env["PATH"] = f"{env_bin}{os.pathsep}{env.get('PATH', '')}"
+
+    try:
+        last_res = None
+        for extra in ([], ["--oversubscribe"]):
+            cmd = [launcher, *extra, "-n", str(n_ranks), *base_worker_args]
+            last_res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if last_res.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                break
+            err_lower = (last_res.stderr or "").lower()
+            if "not enough slots" not in err_lower and "oversubscribe" not in err_lower:
+                break
+
+        if not (last_res and last_res.returncode == 0 and os.path.getsize(out_path) > 0):
+            err_msg = (last_res.stderr.strip() if last_res else "MPI worker failed")
+            print(f"\n[SKIPPED] {processor} ({model_cls.__name__}): {err_msg}")
+            return None
+
+        with open(out_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+
+        if payload.get("status") != "ok" or not payload.get("results"):
+            print(
+                f"\n[SKIPPED] {processor} ({model_cls.__name__}): "
+                f"{payload.get('error') or 'no results'}"
+            )
+            return None
+
+        results = payload["results"]
+        mpi_ranks = payload.get("mpi_ranks") or n_ranks
+        active_sys = detected or _resolve_detected_system(args)
+        for entry in results:
+            entry["mpi_ranks"] = int(mpi_ranks)
+            enrich_entry_with_roofline(
+                entry,
+                active_sys,
+                n_timesteps=args.n_timesteps,
+                n_cores=args.n_cores,
+                mpi_ranks=mpi_ranks,
+                theta=args.theta,
+                fmm_order=args.fmm_order,
+                gpu_tile_width=args.n_tile_width,
+            )
+        header = _print_processor_header(
+            processor, "CPU", expected_big_o, args.n_bodies, args, mpi_ranks=mpi_ranks
+        )
+        for entry in results:
+            _print_result_row(entry, gpu=False)
+        print("─" * len(header) + "\n")
+        return results
+    finally:
+        if os.path.exists(out_path):
+            os.remove(out_path)
+
+
+def run_benchmark_for_processor(
+    processor: str,
+    args: argparse.Namespace,
+    *,
+    detected: DetectedSystem | None = None,
+) -> list[dict] | None:
+    """
+    Execute the benchmark suite for a single processor across all requested N.
+    Returns None if the required hardware or runtime backend is unavailable.
+    """
+    active_sys = detected or _resolve_detected_system(args)
+    if (
+        is_mpi_processor(processor)
+        and _mpi_env_rank_size() is None
+        and (args.n_cores or 1) > 1
+    ):
+        launcher = _find_mpi_launcher()
+        if launcher is not None:
+            return _run_mpi_benchmark_subprocess(
+                processor, args, launcher, detected=active_sys
+            )
+
+    results, _, _ = _run_benchmark_in_process(
+        processor, args, quiet=False, detected=active_sys
+    )
+    return results
 
 
 def _theoretical_basis(N_arr: np.ndarray, expected_big_o: str) -> tuple[np.ndarray, str]:
@@ -572,7 +942,7 @@ def print_big_o_verification_summary(analyses_by_proc: dict[str, dict]) -> None:
 
 
 def save_csv_data(all_results: list[dict], filepath: str) -> None:
-    """Save benchmark metrics to a CSV file."""
+    """Save benchmark and Roofline metrics to a CSV file."""
     os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
     fields = [
         "processor",
@@ -591,9 +961,17 @@ def save_csv_data(all_results: list[dict], filepath: str) -> None:
         "pairs_per_s_m_std",
         "body_steps_per_s_mean",
         "body_steps_per_s_std",
+        "system_id",
+        "precision",
+        "operational_intensity",
+        "attained_gflops",
+        "attained_bw_gbs",
+        "roofline_ceiling_gflops",
+        "roofline_pct",
+        "roofline_bound",
     ]
     with open(filepath, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(all_results)
     print(f"Benchmark CSV data saved → {filepath}")
@@ -756,25 +1134,47 @@ def plot_benchmark_results(
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.list_systems:
+        print_system_catalog()
+        return
+
     processors = resolve_processors(args.processor)
+
+    if args._mpi_worker:
+        _run_mpi_worker(processors[0], args)
+        return
+
+    mpi_info = _mpi_env_rank_size()
+    is_root = (mpi_info is None) or (mpi_info[0] == 0)
+
+    detected_system = _resolve_detected_system(args)
+    if is_root:
+        print_detected_system_banner(detected_system, n_cores=args.n_cores)
 
     results_by_proc: dict[str, list[dict]] = {}
     analyses_by_proc: dict[str, dict] = {}
     all_results: list[dict] = []
 
     for proc in processors:
-        proc_results = run_benchmark_for_processor(proc, args)
+        proc_results = run_benchmark_for_processor(
+            proc, args, detected=detected_system
+        )
         if proc_results is None:
             continue
         results_by_proc[proc] = proc_results
         analyses_by_proc[proc] = analyze_complexity(proc, proc_results)
         all_results.extend(proc_results)
 
+    if not is_root:
+        return
+
     if not results_by_proc:
         print("No implemented models were benchmarked.")
         return
 
     print_big_o_verification_summary(analyses_by_proc)
+    print_roofline_summary(results_by_proc, detected_system)
 
     if args.output_data:
         save_csv_data(all_results, args.output_data)
@@ -819,6 +1219,36 @@ def main(argv: list[str] | None = None) -> None:
             title_prefix="N-Body CPU Solver Complexity & Big-O Verification",
             gpu_mode=False,
         )
+
+    # 4. Separate MPI-only plot (generated when MPI & non-MPI solvers both ran, or if explicitly requested)
+    mpi_results = {p: r for p, r in results_by_proc.items() if is_mpi_processor(p)}
+    non_mpi_results = {p: r for p, r in results_by_proc.items() if not is_mpi_processor(p)}
+    if mpi_results and (non_mpi_results or args.output_mpi_plot):
+        mpi_analyses = {p: analyses_by_proc[p] for p in mpi_results}
+        mpi_plot_path = args.output_mpi_plot or derive_suffixed_plot_path(args.output_plot, "mpi")
+        plot_benchmark_results(
+            results_by_proc=mpi_results,
+            analyses_by_proc=mpi_analyses,
+            n_timesteps=args.n_timesteps,
+            dt=args.dt,
+            output_path=mpi_plot_path,
+            title_prefix="N-Body MPI Solver Scaling & Domain Decomposition Comparison",
+            gpu_mode=False,
+        )
+
+    # 5. Roofline Model plot (always generated using auto-detected or selected hardware profile)
+    roofline_plot_path = args.output_roofline_plot or derive_suffixed_plot_path(
+        args.output_plot, "roofline"
+    )
+    plot_roofline_results(
+        results_by_proc=results_by_proc,
+        detected=detected_system,
+        palette=PALETTE,
+        output_path=roofline_plot_path,
+        n_timesteps=args.n_timesteps,
+        dt=args.dt,
+        n_cores=args.n_cores,
+    )
 
 
 if __name__ == "__main__":
