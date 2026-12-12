@@ -51,6 +51,7 @@ from models import (
     CPUMPIEvenSymmetricModel,
     CPUMPIHilbertFullModel,
     CPUMPIHilbertSymmetricModel,
+    CPUMPINumbaSymmetricModel,
     CPUNumbaUpperTriangleModel,
     CPUSerialBarnesHuttModel,
     CPUSerialFMMModel,
@@ -62,6 +63,7 @@ from models import (
     GPUNumbaModel,
     GPUPyTorchNaiveModel,
     GPUPyTorchUpperTriangleModel,
+    folded_cyclic_rows,
     hilbert_indices_2d,
     partition_counts_and_displs,
 )
@@ -213,6 +215,7 @@ class TestGenericModelAndFactory(unittest.TestCase):
             "cpu-mpi-even-symmetric",
             "cpu-mpi-hilbert-full",
             "cpu-mpi-hilbert-symmetric",
+            "cpu-mpi-numba-symmetric",
             "gpu-pytorch-naive",
             "gpu-pytorch-upper-triangle",
             "gpu-numba",
@@ -377,6 +380,41 @@ class TestMPISolversAndHilbert(unittest.TestCase):
         np.testing.assert_array_equal(counts_small, [1, 1, 0, 0])
         np.testing.assert_array_equal(displs_small, [0, 1, 2, 2])
 
+    def test_folded_cyclic_rows_exact_coverage_and_balance_for_4_to_32_ranks(self):
+        # Verify exact partition of rows 0..N-2 and near-perfect pair balance across 4, 8, 16, 32 ranks
+        for n_bodies, size in ((1000, 4), (1000, 8), (1000, 16), (1000, 32), (17, 3), (2, 4)):
+            all_rows: list[int] = []
+            pair_loads: list[int] = []
+            for r in range(size):
+                rows = folded_cyclic_rows(n_bodies, r, size)
+                self.assertTrue(np.all(np.diff(rows) > 0))
+                all_rows.extend(rows.tolist())
+                pair_loads.append(int(sum(n_bodies - 1 - int(i) for i in rows)))
+
+            expected_rows = list(range(max(0, n_bodies - 1)))
+            self.assertEqual(sorted(all_rows), expected_rows)
+            self.assertEqual(sum(pair_loads), n_bodies * (n_bodies - 1) // 2)
+
+            if n_bodies == 1000:
+                avg = sum(pair_loads) / size
+                max_rel_imbalance = max(abs(load - avg) / avg for load in pair_loads)
+                self.assertLess(max_rel_imbalance, 0.01)
+
+    @unittest.skipUnless(HAS_MPI4PY and HAS_NUMBA, "mpi4py and numba are required")
+    def test_cpu_mpi_numba_symmetric_single_rank_matches_serial(self):
+        pos = _make_deterministic_positions(21, seed=107)
+        ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=12, mG=0.3, r0=0.1)
+        ref.solve(save=False, verbose=False)
+
+        model = CPUMPINumbaSymmetricModel(
+            pos.copy(), dt=0.05, n_timesteps=12, mG=0.3, r0=0.1, row_block=4, col_tile=8
+        )
+        traj = model.solve(save=False, verbose=False)
+        self.assertEqual(traj.shape, (2, 21, 13))
+        self.assertTrue(np.all(np.isfinite(traj)))
+        np.testing.assert_allclose(traj, ref.Pos, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(model.Vel, ref.Vel, rtol=1e-10, atol=1e-10)
+
     @unittest.skipUnless(HAS_MPI4PY, "mpi4py is not installed")
     def test_all_four_mpi_solvers_single_rank_match_serial(self):
         pos = _make_deterministic_positions(21, seed=101)
@@ -459,6 +497,12 @@ np.testing.assert_allclose(model.Vel, ref.Vel, rtol=1e-10, atol=1e-10)
             ("cpu-mpi-even-symmetric", 2, 6, 4),  # N < P edge case
             ("cpu-mpi-hilbert-full", 2, 6, 4),    # N < P edge case
         ]
+        if HAS_NUMBA:
+            cases.extend([
+                ("cpu-mpi-numba-symmetric", 17, 8, 3),
+                ("cpu-mpi-numba-symmetric", 17, 8, 4),
+                ("cpu-mpi-numba-symmetric", 2, 6, 4),  # N < P edge case
+            ])
 
         for proc, n_bodies, n_steps, n_ranks in cases:
             with self.subTest(proc=proc, n_bodies=n_bodies, n_ranks=n_ranks):
@@ -560,7 +604,8 @@ np.testing.assert_allclose(model.Vel, ref.Vel, rtol=1e-10, atol=1e-10)
             self.assertTrue(os.path.isfile(plot_out))
             with open(csv_out, newline="") as f:
                 rows = list(csv.DictReader(f))
-            self.assertEqual(len(rows), 8)  # 4 MPI processors x 2 N values
+            expected_mpi_procs = 5 if HAS_NUMBA else 4
+            self.assertEqual(len(rows), expected_mpi_procs * 2)  # MPI processors x 2 N values
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -856,6 +901,7 @@ class TestBenchmarkTool(unittest.TestCase):
                 "cpu-mpi-even-symmetric",
                 "cpu-mpi-hilbert-full",
                 "cpu-mpi-hilbert-symmetric",
+                "cpu-mpi-numba-symmetric",
             ],
         )
         self.assertEqual(
@@ -954,6 +1000,126 @@ class TestBenchmarkTool(unittest.TestCase):
                         self.assertEqual(len(matches), 1, msg=f"Missing {prefix} in {names}")
                         arr = np.load(matches[0])
                         self.assertEqual(arr.shape, expected_shape)
+
+    def test_benchmark_multi_n_cores_sweep(self):
+        from unittest import mock
+
+        # Parser accepts multiple --n-cores values and normalizes/deduplicates them
+        parser = bench.build_parser()
+        parsed = parser.parse_args([
+            "--processor", "cpu-mpi-numba-symmetric",
+            "--n-cores", "4", "8", "16", "32", "8",
+            "--n-bodies", "100", "200",
+        ])
+        self.assertEqual(bench.normalize_n_cores(parsed.n_cores), [4, 8, 16, 32])
+        with self.assertRaises(ValueError):
+            bench.normalize_n_cores([4, 0])
+
+        labels = [
+            bench.format_series_label("cpu-mpi-numba-symmetric", c, multi_core=True)
+            for c in (4, 8, 16, 32)
+        ]
+        self.assertEqual(
+            labels,
+            [
+                "cpu-mpi-numba-symmetric (4C)",
+                "cpu-mpi-numba-symmetric (8C)",
+                "cpu-mpi-numba-symmetric (16C)",
+                "cpu-mpi-numba-symmetric (32C)",
+            ],
+        )
+        pal = bench.build_series_palette(labels)
+        self.assertEqual(len(set(pal.values())), 4)
+
+        # End-to-end main() sweep across 4, 8, 16, 32 cores (mocking MPI execution so it runs anywhere)
+        recorded_calls: list[tuple[str, int]] = []
+
+        def fake_run(proc, run_args, *, detected=None):
+            c = int(run_args.n_cores)
+            recorded_calls.append((proc, c))
+            rows = []
+            for n in run_args.n_bodies:
+                wall = (1e-6 * (n ** 2)) / c
+                entry = {
+                    "processor": proc,
+                    "device": "CPU",
+                    "expected_big_o": "O(N^2)",
+                    "n_bodies": n,
+                    "wall_mean_s": wall,
+                    "wall_std_s": 0.0,
+                    "cpu_mean_s": wall * c,
+                    "step_time_mean_ms": wall * 1000.0 / run_args.n_timesteps,
+                    "step_time_std_ms": 0.0,
+                    "peak_heap_mb": 2.0,
+                    "peak_gpu_mem_mb": 0.0,
+                    "rss_mb": 50.0,
+                    "pairs_per_s_m_mean": (n * (n - 1) * 0.5 * run_args.n_timesteps / wall) / 1e6,
+                    "pairs_per_s_m_std": 0.0,
+                    "body_steps_per_s_mean": (n * run_args.n_timesteps) / wall,
+                    "body_steps_per_s_std": 0.0,
+                    "mpi_ranks": c,
+                }
+                roofline.enrich_entry_with_roofline(
+                    entry,
+                    detected,
+                    n_timesteps=run_args.n_timesteps,
+                    n_cores=c,
+                    mpi_ranks=c,
+                )
+                rows.append(entry)
+            return rows
+
+        det_sys = roofline.detect_system_profile(
+            cpu_brand="AMD EPYC 9654",
+            cpu_flags={"avx512f"},
+            physical_cores=32,
+            total_ram_gb=128.0,
+            gpu_name="",
+            run_probe=False,
+            peak_cpu_fp64_gflops_override=2000.0,
+            peak_cpu_bw_gbs_override=300.0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_out = os.path.join(tmp, "sweep.csv")
+            plot_out = os.path.join(tmp, "sweep.png")
+            roof_out = os.path.join(tmp, "sweep_roofline.png")
+            with (
+                mock.patch.object(bench, "_mpi_env_rank_size", return_value=None),
+                mock.patch.object(bench, "_resolve_detected_system", return_value=det_sys),
+                mock.patch.object(bench, "run_benchmark_for_processor", side_effect=fake_run),
+            ):
+                bench.main([
+                    "--processor", "cpu-mpi-numba-symmetric",
+                    "--n-cores", "4", "8", "16", "32",
+                    "--n-bodies", "200", "400",
+                    "--n-timesteps", "10",
+                    "--repeats", "1",
+                    "--warmup", "0",
+                    "--output-data", csv_out,
+                    "--output-plot", plot_out,
+                    "--output-roofline-plot", roof_out,
+                ])
+
+            self.assertEqual(
+                recorded_calls,
+                [
+                    ("cpu-mpi-numba-symmetric", 4),
+                    ("cpu-mpi-numba-symmetric", 8),
+                    ("cpu-mpi-numba-symmetric", 16),
+                    ("cpu-mpi-numba-symmetric", 32),
+                ],
+            )
+            self.assertTrue(os.path.isfile(csv_out))
+            self.assertTrue(os.path.isfile(plot_out))
+            self.assertTrue(os.path.isfile(roof_out))
+            with open(csv_out, newline="") as f:
+                csv_rows = list(csv.DictReader(f))
+            self.assertEqual(len(csv_rows), 8)  # 4 core counts x 2 N values
+            self.assertEqual(
+                sorted({int(r["mpi_ranks"]) for r in csv_rows}),
+                [4, 8, 16, 32],
+            )
 
 
 # ═════════════════════════════════════════════════════════════════════════════

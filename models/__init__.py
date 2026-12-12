@@ -18,6 +18,7 @@ from .cpu_mpi_even_full_model import CPUMPIEvenFullModel
 from .cpu_mpi_even_symmetric_model import CPUMPIEvenSymmetricModel
 from .cpu_mpi_hilbert_full_model import CPUMPIHilbertFullModel
 from .cpu_mpi_hilbert_symmetric_model import CPUMPIHilbertSymmetricModel
+from .cpu_mpi_numba_symmetric_model import CPUMPINumbaSymmetricModel, folded_cyclic_rows
 from .gpu_pytorch_naive_model import GPUPyTorchNaiveModel
 from .gpu_pytorch_upper_triangle_model import GPUPyTorchUpperTriangleModel
 from .gpu_numba_model import GPUNumbaModel
@@ -38,6 +39,8 @@ __all__ = [
     "CPUMPIEvenSymmetricModel",
     "CPUMPIHilbertFullModel",
     "CPUMPIHilbertSymmetricModel",
+    "CPUMPINumbaSymmetricModel",
+    "folded_cyclic_rows",
     "hilbert_indices_2d",
     "partition_counts_and_displs",
     "GPUPyTorchNaiveModel",

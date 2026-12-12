@@ -1112,6 +1112,19 @@ def estimate_solver_work_and_traffic(
         )
         force_bytes = n_force_evals * bytes_per_eval
 
+    elif processor == "cpu-mpi-numba-symmetric":
+        # Folded-cyclic L1-tiled (64x512) Numba symmetric kernel + single Allreduce(2*N)
+        P = float(max(1, mpi_ranks))
+        n_local = N / P
+        n_row_blocks = math.ceil(n_local / 64.0)
+        force_flops = n_force_evals * (15.0 * pairs_sym)
+        # Each rank streams pos_x, pos_y, acc_x, acc_y (~4*N) over upper-triangle half
+        # per 64-row block, plus MPI.Allreduce on (2, N) doubles
+        bytes_per_eval = (
+            P * (0.5 * n_row_blocks * 4.0 * N + 4.0 * N) * elem_bytes
+        )
+        force_bytes = n_force_evals * bytes_per_eval
+
     elif processor == "cpu-serial-barnes-hutt":
         eff_theta = max(theta, 0.25)
         interactions_per_body = min(
@@ -1318,11 +1331,11 @@ def print_roofline_summary(
     scope = "gpu" if gpu_only else ("cpu" if cpu_only else "all")
     hw_title = detected.hardware_label(scope=scope)
 
-    print("=" * 116)
+    print("=" * 124)
     print(f" Roofline Model Bottleneck & Efficiency Summary  [{hw_title}]")
-    print("=" * 116)
+    print("=" * 124)
     header = (
-        f"{'Processor':<27} | {'Prec':<4} | {'Max N':>7} | {'Op. Int. (FLOP/B)':>17} | "
+        f"{'Processor':<34} | {'Prec':<4} | {'Max N':>7} | {'Op. Int. (FLOP/B)':>17} | "
         f"{'Attained (GF/s)':>15} | {'Ceiling (GF/s)':>14} | {'% Roof':>7} | {'Regime'}"
     )
     print(header)
@@ -1330,13 +1343,13 @@ def print_roofline_summary(
     for proc, entries in results_by_proc.items():
         last = entries[-1]
         print(
-            f"{proc:<27} | {last.get('precision', 'FP64'):<4} | {last['n_bodies']:>7d} | "
+            f"{proc:<34} | {last.get('precision', 'FP64'):<4} | {last['n_bodies']:>7d} | "
             f"{last.get('operational_intensity', 0.0):>17.3f} | "
             f"{last.get('attained_gflops', 0.0):>15.3f} | "
             f"{last.get('roofline_ceiling_gflops', 0.0):>14.2f} | "
             f"{last.get('roofline_pct', 0.0):>6.2f}% | {last.get('roofline_bound', 'n/a')}"
         )
-    print("=" * 116 + "\n")
+    print("=" * 124 + "\n")
 
 
 def _draw_single_roofline_panel(

@@ -40,6 +40,7 @@ n-body-knows-the-trouble/
 │   ├── cpu_mpi_even_symmetric_model.py
 │   ├── cpu_mpi_hilbert_full_model.py
 │   ├── cpu_mpi_hilbert_symmetric_model.py
+│   ├── cpu_mpi_numba_symmetric_model.py
 │   ├── gpu_pytorch_naive_model.py
 │   ├── gpu_pytorch_upper_triangle_model.py
 │   └── gpu_numba_model.py
@@ -73,7 +74,7 @@ n-body-knows-the-trouble/
 
 | Argument | Type | Default | Description |
 |---|---|---|---|
-| `--processor` | string | **Required** | Choice of back-end: `cpu-serial`, `cpu-serial-barnes-hutt`, `cpu-serial-fmm`, `cpu-numba-upper-triangle`, `cpu-mpi-even-full`, `cpu-mpi-even-symmetric`, `cpu-mpi-hilbert-full`, `cpu-mpi-hilbert-symmetric`, `gpu-pytorch-naive`, `gpu-pytorch-upper-triangle`, or `gpu-numba`. |
+| `--processor` | string | **Required** | Choice of back-end: `cpu-serial`, `cpu-serial-barnes-hutt`, `cpu-serial-fmm`, `cpu-numba-upper-triangle`, `cpu-mpi-even-full`, `cpu-mpi-even-symmetric`, `cpu-mpi-hilbert-full`, `cpu-mpi-hilbert-symmetric`, `cpu-mpi-numba-symmetric`, `gpu-pytorch-naive`, `gpu-pytorch-upper-triangle`, or `gpu-numba`. |
 | `--theta` | float | `0.5` | Opening-angle threshold for Barnes-Hut / FMM solvers. |
 | `--fmm-order` | int | `5` | Multipole expansion order for `cpu-serial-fmm`. |
 | `--n-bodies` | int | None | Number of random particles to generate (mutually exclusive with `--initial-condition`). |
@@ -154,6 +155,7 @@ Video saved → renders/20261116_204010_e4f5a6b7_initial.mp4
 | Argument | Type | Default | Description |
 |---|---|---|---|
 | `--processor` | strings | all registered | One or more solver back-ends or group aliases (`all`, `cpu-all`, `cpu-mpi-all`, `gpu-all`). |
+| `--n-cores` | ints | `4` | One or more CPU core / MPI rank counts to benchmark (e.g. `--n-cores 4 8 16 32`). |
 | `--theta` | float | `0.5` | Barnes-Hut / FMM opening-angle threshold. |
 | `--fmm-order` | int | `5` | Multipole expansion order for FMM. |
 | `--n-bodies` | ints | `200 400 600 800` | List of particle counts to benchmark. |

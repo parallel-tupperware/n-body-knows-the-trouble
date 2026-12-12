@@ -85,10 +85,69 @@ PALETTE: dict[str, tuple[str, str]] = {
     "cpu-mpi-even-symmetric": ("#17becf", "s"),
     "cpu-mpi-hilbert-full": ("#9467bd", "^"),
     "cpu-mpi-hilbert-symmetric": ("#e377c2", "v"),
+    "cpu-mpi-numba-symmetric": ("#d35400", "D"),
     "gpu-pytorch-naive": ("#c0392b", "X"),
     "gpu-pytorch-upper-triangle": ("#e67e22", "*"),
     "gpu-numba": ("#2c3e50", "h"),
 }
+
+_SWEEP_STYLE_CYCLE: list[tuple[str, str]] = [
+    ("#1f77b4", "o"),
+    ("#d35400", "s"),
+    ("#27ae60", "^"),
+    ("#8e44ad", "D"),
+    ("#c0392b", "v"),
+    ("#17becf", "P"),
+    ("#e67e22", "*"),
+    ("#2c3e50", "h"),
+    ("#e377c2", "X"),
+    ("#16a085", "<"),
+    ("#7f8c8d", ">"),
+    ("#bcbd22", "p"),
+]
+
+
+def normalize_n_cores(raw: int | list[int] | None) -> list[int]:
+    """
+    Normalize ``--n-cores`` (single int, list of ints, or None) into an ordered,
+    deduplicated list of positive integers.
+    """
+    if raw is None:
+        return [4]
+    vals = [raw] if isinstance(raw, int) else list(raw)
+    if not vals:
+        return [4]
+    out: list[int] = []
+    for v in vals:
+        iv = int(v)
+        if iv < 1:
+            raise ValueError(f"--n-cores values must be >= 1, got {iv}")
+        if iv not in out:
+            out.append(iv)
+    return out
+
+
+def format_series_label(processor: str, n_cores: int, *, multi_core: bool) -> str:
+    """Format a benchmark series label, appending ``(<n_cores>C)`` during multi-core sweeps."""
+    if multi_core and is_mpi_processor(processor):
+        return f"{processor} ({n_cores}C)"
+    return processor
+
+
+def build_series_palette(labels: list[str]) -> dict[str, tuple[str, str]]:
+    """
+    Build a ``label -> (color, marker)`` mapping that preserves canonical ``PALETTE``
+    styles for single-core runs while giving distinct styles to multi-core series.
+    """
+    resolved: dict[str, tuple[str, str]] = {}
+    sweep_idx = 0
+    for label in labels:
+        if label in PALETTE:
+            resolved[label] = PALETTE[label]
+        else:
+            resolved[label] = _SWEEP_STYLE_CYCLE[sweep_idx % len(_SWEEP_STYLE_CYCLE)]
+            sweep_idx += 1
+    return resolved
 
 
 def is_gpu_processor(processor: str) -> bool:
@@ -197,8 +256,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--n-cores",
         type=int,
-        default=4,
-        help="Number of CPU cores / MPI ranks when benchmarking parallel or MPI solvers (default: 4).",
+        nargs="+",
+        default=[4],
+        help=(
+            "One or more CPU core / MPI rank counts when benchmarking parallel or MPI solvers "
+            "(e.g. --n-cores 4 8 16 32; default: 4)."
+        ),
     )
     parser.add_argument(
         "--theta",
@@ -385,13 +448,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _make_model(processor: str, n_bodies: int, args: argparse.Namespace):
+    n_cores_val = normalize_n_cores(getattr(args, "n_cores", 4))[0]
     model_args = argparse.Namespace(
         processor=processor,
         initial_condition=None,
         n_bodies=n_bodies,
         dt=args.dt,
         n_timesteps=args.n_timesteps,
-        n_cores=args.n_cores,
+        n_cores=n_cores_val,
         theta=args.theta,
         fmm_order=args.fmm_order,
         mG=args.mG,
@@ -596,6 +660,7 @@ def _run_benchmark_in_process(
     mpi_info = _mpi_env_rank_size() if mpi else None
     is_root = (mpi_info is None) or (mpi_info[0] == 0)
     mpi_ranks = mpi_info[1] if mpi_info is not None else (1 if mpi else None)
+    n_cores_val = normalize_n_cores(getattr(args, "n_cores", 4))[0]
 
     # Quick probe to verify the solver is implemented & required hardware/libs exist
     try:
@@ -605,7 +670,7 @@ def _run_benchmark_in_process(
             n_bodies=min(10, n_list[0]),
             dt=args.dt,
             n_timesteps=1,
-            n_cores=args.n_cores,
+            n_cores=n_cores_val,
             theta=args.theta,
             fmm_order=args.fmm_order,
             mG=args.mG,
@@ -722,7 +787,7 @@ def _run_benchmark_in_process(
             entry,
             active_sys,
             n_timesteps=args.n_timesteps,
-            n_cores=args.n_cores,
+            n_cores=n_cores_val,
             mpi_ranks=mpi_ranks,
             theta=args.theta,
             fmm_order=args.fmm_order,
@@ -803,7 +868,7 @@ def _run_mpi_benchmark_subprocess(
     """Launch an MPI benchmark worker under mpiexec/mpirun for multi-rank timing."""
     model_cls = ModelFactory.get_model_class(processor)
     expected_big_o = getattr(model_cls, "EXPECTED_COMPLEXITY", "O(N^2)")
-    n_ranks = max(1, int(args.n_cores or 1))
+    n_ranks = normalize_n_cores(getattr(args, "n_cores", 4))[0]
 
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
         out_path = tmp.name
@@ -848,6 +913,9 @@ def _run_mpi_benchmark_subprocess(
     env = os.environ.copy()
     env_bin = Path(sys.executable).resolve().parent
     env["PATH"] = f"{env_bin}{os.pathsep}{env.get('PATH', '')}"
+    if n_ranks > 1:
+        for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env.setdefault(var, "1")
 
     try:
         last_res = None
@@ -884,7 +952,7 @@ def _run_mpi_benchmark_subprocess(
                 entry,
                 active_sys,
                 n_timesteps=args.n_timesteps,
-                n_cores=args.n_cores,
+                n_cores=n_ranks,
                 mpi_ranks=mpi_ranks,
                 theta=args.theta,
                 fmm_order=args.fmm_order,
@@ -918,10 +986,11 @@ def run_benchmark_for_processor(
     Returns None if the required hardware or runtime backend is unavailable.
     """
     active_sys = detected or _resolve_detected_system(args)
+    n_cores_val = normalize_n_cores(getattr(args, "n_cores", 4))[0]
     if (
         is_mpi_processor(processor)
         and _mpi_env_rank_size() is None
-        and (args.n_cores or 1) > 1
+        and n_cores_val > 1
     ):
         launcher = _find_mpi_launcher()
         if launcher is not None:
@@ -949,7 +1018,12 @@ def analyze_complexity(processor: str, results: list[dict]) -> dict:
     Fit empirical power law T(N) = a * N^b and check whether it matches the model's
     predicted Big-O complexity over the tested particle counts.
     """
-    model_cls = ModelFactory.get_model_class(processor)
+    base_proc = (
+        str(results[0]["processor"])
+        if (results and "processor" in results[0])
+        else processor
+    )
+    model_cls = ModelFactory.get_model_class(base_proc)
     expected_big_o = getattr(model_cls, "EXPECTED_COMPLEXITY", "O(N^2)")
 
     N_arr = np.array([r["n_bodies"] for r in results], dtype=float)
@@ -1027,11 +1101,11 @@ def analyze_complexity(processor: str, results: list[dict]) -> dict:
 
 def print_big_o_verification_summary(analyses_by_proc: dict[str, dict]) -> None:
     """Print an overall Big-O verification summary across all benchmarked models."""
-    print("=" * 102)
+    print("=" * 109)
     print(" Big-O Complexity Verification Summary")
-    print("=" * 102)
+    print("=" * 109)
     header = (
-        f"{'Processor':<27} | {'Dev':<3} | {'Predicted':<11} | {'Exp. Slope':>10} | "
+        f"{'Processor':<34} | {'Dev':<3} | {'Predicted':<11} | {'Exp. Slope':>10} | "
         f"{'Meas. Slope':>11} | {'Theory R²':>9} | {'Status'}"
     )
     print(header)
@@ -1039,10 +1113,10 @@ def print_big_o_verification_summary(analyses_by_proc: dict[str, dict]) -> None:
     for proc, a in analyses_by_proc.items():
         status = "PASS" if a["passed"] else "FAIL"
         print(
-            f"{proc:<27} | {a['device']:<3} | {a['expected_big_o']:<11} | {a['expected_slope']:>10.2f} | "
+            f"{proc:<34} | {a['device']:<3} | {a['expected_big_o']:<11} | {a['expected_slope']:>10.2f} | "
             f"{a['b_empirical']:>11.2f} | {a['r2_theoretical']:>9.4f} | {status}"
         )
-    print("=" * 102 + "\n")
+    print("=" * 109 + "\n")
 
 
 def save_csv_data(all_results: list[dict], filepath: str) -> None:
@@ -1051,6 +1125,7 @@ def save_csv_data(all_results: list[dict], filepath: str) -> None:
     fields = [
         "processor",
         "device",
+        "mpi_ranks",
         "expected_big_o",
         "n_bodies",
         "wall_mean_s",
@@ -1094,6 +1169,7 @@ def plot_benchmark_results(
     gpu_mode: bool = False,
     detected: DetectedSystem | None = None,
     plot_scope: str = "all",
+    palette: dict[str, tuple[str, str]] | None = None,
 ) -> None:
     """
     Generate a 4-panel visualization comparing time complexity and performance.
@@ -1106,6 +1182,7 @@ def plot_benchmark_results(
         return
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    active_palette = palette if palette is not None else build_series_palette(list(results_by_proc.keys()))
 
     plt.style.use(
         "seaborn-v0_8-darkgrid"
@@ -1127,7 +1204,7 @@ def plot_benchmark_results(
 
     for proc, results in results_by_proc.items():
         analysis = analyses_by_proc[proc]
-        color, marker = PALETTE.get(proc, ("#34495e", "o"))
+        color, marker = active_palette.get(proc, ("#34495e", "o"))
 
         N = analysis["N_arr"]
         T_mean = analysis["T_arr"]
@@ -1243,11 +1320,14 @@ def plot_benchmark_results(
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    n_cores_list = normalize_n_cores(args.n_cores)
 
     processors = resolve_processors(args.processor)
 
     if args._mpi_worker:
-        _run_mpi_worker(processors[0], args)
+        worker_args = argparse.Namespace(**vars(args))
+        worker_args.n_cores = n_cores_list[0]
+        _run_mpi_worker(processors[0], worker_args)
         return
 
     if not getattr(args, "_run_timestamp", None):
@@ -1262,21 +1342,42 @@ def main(argv: list[str] | None = None) -> None:
         args, processors=processors, run_probe=is_root
     )
     if is_root:
-        print_detected_system_banner(detected_system, n_cores=args.n_cores)
+        print_detected_system_banner(detected_system, n_cores=max(n_cores_list))
+        if mpi_info is not None and len(n_cores_list) > 1:
+            print(
+                f"[NOTE] Already running inside an MPI communicator of {mpi_info[1]} ranks; "
+                "running MPI solvers once with the active communicator size.\n"
+            )
 
     results_by_proc: dict[str, list[dict]] = {}
     analyses_by_proc: dict[str, dict] = {}
     all_results: list[dict] = []
+    multi_core = len(n_cores_list) > 1
 
     for proc in processors:
-        proc_results = run_benchmark_for_processor(
-            proc, args, detected=detected_system
-        )
-        if proc_results is None:
-            continue
-        results_by_proc[proc] = proc_results
-        analyses_by_proc[proc] = analyze_complexity(proc, proc_results)
-        all_results.extend(proc_results)
+        if is_mpi_processor(proc) and mpi_info is None:
+            core_sweep = n_cores_list
+        elif is_mpi_processor(proc) and mpi_info is not None:
+            core_sweep = [mpi_info[1]]
+        else:
+            core_sweep = [n_cores_list[0]]
+
+        for core_count in core_sweep:
+            run_args = argparse.Namespace(**vars(args))
+            run_args.n_cores = core_count
+            proc_results = run_benchmark_for_processor(
+                proc, run_args, detected=detected_system
+            )
+            if proc_results is None:
+                continue
+            series_label = format_series_label(
+                proc,
+                core_count,
+                multi_core=(multi_core and mpi_info is None),
+            )
+            results_by_proc[series_label] = proc_results
+            analyses_by_proc[series_label] = analyze_complexity(series_label, proc_results)
+            all_results.extend(proc_results)
 
     if not is_root:
         return
@@ -1291,6 +1392,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.output_data:
         save_csv_data(all_results, args.output_data)
 
+    series_palette = build_series_palette(list(results_by_proc.keys()))
     all_gpu = all(is_gpu_processor(p) for p in results_by_proc)
     all_cpu = all(not is_gpu_processor(p) for p in results_by_proc)
     combined_scope = "gpu" if all_gpu else ("cpu" if all_cpu else "all")
@@ -1306,6 +1408,7 @@ def main(argv: list[str] | None = None) -> None:
         gpu_mode=all_gpu,
         detected=detected_system,
         plot_scope=combined_scope,
+        palette=series_palette,
     )
 
     # 2. Separate GPU-only plot (always generated when any GPU solver was benchmarked)
@@ -1323,6 +1426,7 @@ def main(argv: list[str] | None = None) -> None:
             gpu_mode=True,
             detected=detected_system,
             plot_scope="gpu",
+            palette=series_palette,
         )
 
     # 3. Separate CPU-only plot (generated when both CPU and GPU solvers ran, or if explicitly requested)
@@ -1340,6 +1444,7 @@ def main(argv: list[str] | None = None) -> None:
             gpu_mode=False,
             detected=detected_system,
             plot_scope="cpu",
+            palette=series_palette,
         )
 
     # 4. Separate MPI-only plot (generated when MPI & non-MPI solvers both ran, or if explicitly requested)
@@ -1358,6 +1463,7 @@ def main(argv: list[str] | None = None) -> None:
             gpu_mode=False,
             detected=detected_system,
             plot_scope="mpi",
+            palette=series_palette,
         )
 
     # 5. Roofline Model plot (always generated using auto-detected & probed hardware parameters)
@@ -1367,11 +1473,11 @@ def main(argv: list[str] | None = None) -> None:
     plot_roofline_results(
         results_by_proc=results_by_proc,
         detected=detected_system,
-        palette=PALETTE,
+        palette=series_palette,
         output_path=roofline_plot_path,
         n_timesteps=args.n_timesteps,
         dt=args.dt,
-        n_cores=args.n_cores,
+        n_cores=max(n_cores_list),
     )
 
 

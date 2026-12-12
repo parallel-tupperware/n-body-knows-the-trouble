@@ -7,6 +7,7 @@ from models.cpu_mpi_even_full_model import CPUMPIEvenFullModel
 from models.cpu_mpi_even_symmetric_model import CPUMPIEvenSymmetricModel
 from models.cpu_mpi_hilbert_full_model import CPUMPIHilbertFullModel
 from models.cpu_mpi_hilbert_symmetric_model import CPUMPIHilbertSymmetricModel
+from models.cpu_mpi_numba_symmetric_model import CPUMPINumbaSymmetricModel
 from models.gpu_pytorch_naive_model import GPUPyTorchNaiveModel
 from models.gpu_pytorch_upper_triangle_model import GPUPyTorchUpperTriangleModel
 from models.gpu_numba_model import GPUNumbaModel
@@ -22,6 +23,7 @@ class ModelFactory:
         "cpu-mpi-even-symmetric": CPUMPIEvenSymmetricModel,
         "cpu-mpi-hilbert-full": CPUMPIHilbertFullModel,
         "cpu-mpi-hilbert-symmetric": CPUMPIHilbertSymmetricModel,
+        "cpu-mpi-numba-symmetric": CPUMPINumbaSymmetricModel,
         "gpu-pytorch-naive": GPUPyTorchNaiveModel,
         "gpu-pytorch-upper-triangle": GPUPyTorchUpperTriangleModel,
         "gpu-numba": GPUNumbaModel,
