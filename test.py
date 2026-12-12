@@ -828,6 +828,10 @@ class TestBenchmarkTool(unittest.TestCase):
             self.assertIn("device", rows[0])
             self.assertIn("peak_gpu_mem_mb", rows[0])
             self.assertIn("system_id", rows[0])
+            self.assertIn("cpu_model", rows[0])
+            self.assertIn("gpu_model", rows[0])
+            self.assertNotEqual(rows[0]["system_id"], "generic-host")
+            self.assertTrue(len(rows[0]["cpu_model"]) > 0)
             self.assertIn("operational_intensity", rows[0])
             self.assertIn("attained_gflops", rows[0])
             self.assertIn("roofline_bound", rows[0])
@@ -1127,145 +1131,92 @@ class TestInstallerDelftBlue(unittest.TestCase):
 # ═════════════════════════════════════════════════════════════════════════════
 
 class TestRooflineModel(unittest.TestCase):
-    def test_all_delftblue_nodes_and_ryzen_6850u_profiles_exist(self):
-        expected_ids = {
-            "delftblue-compute-p1",
-            "delftblue-compute-p2",
-            "delftblue-memory-a",
-            "delftblue-memory-b",
-            "delftblue-gpu-v100",
-            "delftblue-gpu-a100",
-            "delftblue-gpu-a100-small",
-            "delftblue-visual",
-            "delftblue-login",
-            "laptop-ryzen7-pro-6850u",
-            "workstation-xeon-e5-2680v3",
-        }
-        self.assertEqual(set(roofline.SYSTEM_PROFILES.keys()), expected_ids)
+    def test_no_hardcoded_hardware_presets_exist(self):
+        self.assertFalse(hasattr(roofline, "SYSTEM_PROFILES"))
+        self.assertFalse(hasattr(roofline, "print_system_catalog"))
 
-        # Spot-check architectural formulas
-        p1 = roofline.SYSTEM_PROFILES["delftblue-compute-p1"]
-        self.assertAlmostEqual(p1.cpu_peak_fp64_gflops, 48 * 3.0 * 32)
-        self.assertAlmostEqual(p1.cpu_mem_bw_gbs, 281.6)
+        # CLI should no longer expose --system or --list-systems
+        parser = bench.build_parser()
+        option_strings = {opt for action in parser._actions for opt in action.option_strings}
+        self.assertNotIn("--system", option_strings)
+        self.assertNotIn("--list-systems", option_strings)
+        self.assertIn("--roofline-gpu-peak-gflops", option_strings)
+        self.assertIn("--roofline-gpu-bw-gbs", option_strings)
 
-        p2 = roofline.SYSTEM_PROFILES["delftblue-compute-p2"]
-        self.assertAlmostEqual(p2.cpu_peak_fp64_gflops, 64 * 2.1 * 32)
-        self.assertAlmostEqual(p2.cpu_mem_bw_gbs, 614.4)
-
-        lap = roofline.SYSTEM_PROFILES["laptop-ryzen7-pro-6850u"]
-        self.assertAlmostEqual(lap.cpu_peak_fp64_gflops, 8 * 2.7 * 16)
-        self.assertAlmostEqual(lap.cpu_per_core_fp64_gflops, 43.2)
-
-        xeon = roofline.SYSTEM_PROFILES["workstation-xeon-e5-2680v3"]
-        self.assertAlmostEqual(xeon.cpu_peak_fp64_gflops, 12 * 2.5 * 16)
-        self.assertAlmostEqual(xeon.cpu_mem_bw_gbs, 68.0)
-
-    def test_auto_detection_of_every_delftblue_node_and_laptop(self):
-        # 1. Laptop Ryzen 7 PRO 6850U
-        det_lap = roofline.detect_system_profile(
-            cpu_brand="AMD Ryzen 7 PRO 6850U with Radeon Graphics",
-            physical_cores=8,
-            total_ram_gb=16.0,
-            gpu_name="",
-            hostname="my-laptop",
-            environ={},
+    def test_dynamic_hardware_detection_and_clean_naming(self):
+        # 1. GPU + CPU host (e.g., RTX 5090 + EPYC)
+        det_gpu = roofline.detect_system_profile(
+            cpu_brand="AMD EPYC 9654 96-Core Processor",
+            cpu_flags={"avx512f", "avx2", "fma"},
+            physical_cores=96,
+            cpu_sockets=1,
+            base_clock_ghz=2.4,
+            boost_clock_ghz=3.7,
+            total_ram_gb=256.0,
+            gpu_name="GPU 0: NVIDIA GeForce RTX 5090 (UUID: GPU-1234)",
+            gpu_count=1,
+            gpu_vram_gb=32.0,
+            gpu_sm_count=170,
+            gpu_compute_cap="12.0",
+            hostname="gpu-work-01.corp.local",
+            environ={"SLURM_CPUS_ON_NODE": "16"},
+            run_probe=False,
+            peak_gpu_fp32_gflops_override=104800.0,
+            peak_gpu_bw_gbs_override=1792.0,
         )
-        self.assertEqual(det_lap.profile.system_id, "laptop-ryzen7-pro-6850u")
-        self.assertEqual(det_lap.active_cpu_cores, 8)
+        self.assertEqual(det_gpu.profile.gpu_model, "NVIDIA GeForce RTX 5090")
+        self.assertEqual(det_gpu.profile.cpu_model, "AMD EPYC 9654 96-Core Processor")
+        self.assertEqual(det_gpu.profile.isa, "AVX-512")
+        self.assertEqual(det_gpu.active_cpu_cores, 16)
+        self.assertIn("nvidia-geforce-rtx-5090", det_gpu.profile.system_id)
+        self.assertIn("NVIDIA GeForce RTX 5090", det_gpu.profile.display_name)
+        self.assertIn("NVIDIA GeForce RTX 5090 (32 GB VRAM)", det_gpu.hardware_label("gpu"))
+        self.assertIn("AMD EPYC 9654", det_gpu.hardware_label("cpu"))
+        self.assertAlmostEqual(det_gpu.effective_gpu_fp32_gflops, 104800.0)
+        self.assertAlmostEqual(det_gpu.effective_gpu_bw_gbs, 1792.0)
 
-        det_xeon = roofline.detect_system_profile(
+        # 2. CPU-only host
+        det_cpu = roofline.detect_system_profile(
             cpu_brand="Intel(R) Xeon(R) CPU E5-2680 v3 @ 2.50GHz",
+            cpu_flags={"avx2", "fma"},
             physical_cores=12,
+            cpu_sockets=1,
             total_ram_gb=80.0,
-            gpu_name="NVIDIA T400",
-            hostname="my-workstation",
-            environ={},
-        )
-        self.assertEqual(det_xeon.profile.system_id, "workstation-xeon-e5-2680v3")
-        self.assertEqual(det_xeon.active_cpu_cores, 12)
-
-        # 2. DelftBlue compute-p1 vs memory-a vs memory-b (distinguished by RAM)
-        for ram, expected in (
-            (192.0, "delftblue-compute-p1"),
-            (768.0, "delftblue-memory-a"),
-            (1536.0, "delftblue-memory-b"),
-        ):
-            det = roofline.detect_system_profile(
-                cpu_brand="Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz",
-                physical_cores=48,
-                total_ram_gb=ram,
-                gpu_name="",
-                hostname="node001.delftblue.tudelft.nl",
-                environ={"SLURM_CPUS_ON_NODE": "12"},
-            )
-            self.assertEqual(det.profile.system_id, expected)
-            self.assertEqual(det.active_cpu_cores, 12)
-
-        # 3. DelftBlue compute-p2
-        det_p2 = roofline.detect_system_profile(
-            cpu_brand="Intel(R) Xeon(R) Gold 6448Y",
-            physical_cores=64,
-            total_ram_gb=256.0,
             gpu_name="",
-            hostname="node250.delftblue.tudelft.nl",
+            hostname="workstation01",
             environ={},
+            run_probe=False,
         )
-        self.assertEqual(det_p2.profile.system_id, "delftblue-compute-p2")
+        self.assertEqual(det_cpu.profile.cpu_model, "Intel Xeon E5-2680 v3 @ 2.50GHz")
+        self.assertIsNone(det_cpu.profile.gpu_model)
+        self.assertEqual(det_cpu.profile.system_id, "intel-xeon-e5-2680-v3")
+        self.assertEqual(det_cpu.profile.display_name, "Intel Xeon E5-2680 v3")
+        self.assertEqual(det_cpu.profile.isa, "AVX2")
+        self.assertAlmostEqual(det_cpu.profile.base_clock_ghz, 2.5)
+        self.assertEqual(det_cpu.active_cpu_cores, 12)
 
-        # 4. DelftBlue gpu-v100
-        det_v100 = roofline.detect_system_profile(
-            cpu_brand="AMD EPYC 7402 24-Core Processor",
-            physical_cores=48,
-            total_ram_gb=256.0,
-            gpu_name="Tesla V100S-PCIE-32GB",
-            hostname="gpu01.delftblue.tudelft.nl",
-            environ={"SLURM_JOB_PARTITION": "gpu-v100"},
+    def test_live_cpu_roofline_probe_and_enrichment(self):
+        det = roofline.detect_system_profile(probe_cpu=True, probe_gpu=False, run_probe=True)
+        self.assertGreater(det.peak_cpu_bw_gbs, 0.0)
+        self.assertGreater(det.active_allocation_fp64_gflops, 0.0)
+        self.assertGreater(det.effective_cpu_1core_fp64_gflops, 0.0)
+        self.assertLessEqual(
+            det.effective_cpu_1core_fp64_gflops, det.active_allocation_fp64_gflops + 1e-6
         )
-        self.assertEqual(det_v100.profile.system_id, "delftblue-gpu-v100")
+        self.assertNotEqual(det.profile.system_id, "generic-host")
 
-        # 5. DelftBlue gpu-a100 and gpu-a100-small (MIG)
-        det_a100 = roofline.detect_system_profile(
-            cpu_brand="Intel(R) Xeon(R) Gold 6448Y",
-            physical_cores=64,
-            total_ram_gb=512.0,
-            gpu_name="NVIDIA A100 80GB PCIe",
-            hostname="gpu11.delftblue.tudelft.nl",
-            environ={"SLURM_JOB_PARTITION": "gpu-a100"},
-        )
-        self.assertEqual(det_a100.profile.system_id, "delftblue-gpu-a100")
+        entry = {
+            "processor": "cpu-serial",
+            "n_bodies": 200,
+            "wall_mean_s": 0.25,
+        }
+        roofline.enrich_entry_with_roofline(entry, det, n_timesteps=20)
+        self.assertEqual(entry["system_id"], det.profile.system_id)
+        self.assertEqual(entry["cpu_model"], det.profile.cpu_model)
+        self.assertGreater(entry["roofline_ceiling_gflops"], 0.0)
+        self.assertIn(entry["roofline_bound"], ("memory-bound", "compute-bound"))
 
-        det_mig = roofline.detect_system_profile(
-            cpu_brand="Intel(R) Xeon(R) Gold 6448Y",
-            physical_cores=64,
-            total_ram_gb=512.0,
-            gpu_name="NVIDIA A100 80GB PCIe MIG 1g.10gb",
-            hostname="gpu12.delftblue.tudelft.nl",
-            environ={},
-        )
-        self.assertEqual(det_mig.profile.system_id, "delftblue-gpu-a100-small")
-
-        # 6. DelftBlue visual & login nodes (both use Xeon Gold 6226R)
-        det_vis = roofline.detect_system_profile(
-            cpu_brand="Intel(R) Xeon(R) Gold 6226R CPU @ 2.90GHz",
-            physical_cores=32,
-            total_ram_gb=192.0,
-            gpu_name="Quadro RTX 4000",
-            hostname="visual01.delftblue.tudelft.nl",
-            environ={},
-        )
-        self.assertEqual(det_vis.profile.system_id, "delftblue-visual")
-
-        det_login = roofline.detect_system_profile(
-            cpu_brand="Intel(R) Xeon(R) Gold 6226R CPU @ 2.90GHz",
-            physical_cores=32,
-            total_ram_gb=384.0,
-            gpu_name="",
-            hostname="login01.delftblue.tudelft.nl",
-            environ={},
-        )
-        self.assertEqual(det_login.profile.system_id, "delftblue-login")
-
-    def test_roofline_work_traffic_and_cli_list_systems(self):
+    def test_roofline_work_traffic_and_gpu_plot_generation(self):
         # Symmetric MPI solver must execute ~half the FLOPs of Full MPI solver
         w_full = roofline.estimate_solver_work_and_traffic(
             "cpu-mpi-even-full", n_bodies=500, n_timesteps=20, mpi_ranks=4
@@ -1281,18 +1232,40 @@ class TestRooflineModel(unittest.TestCase):
             w_hilb["operational_intensity"], w_full["operational_intensity"]
         )
 
-        # CLI --list-systems exits 0 and lists all DelftBlue & laptop profiles
-        res = subprocess.run(
-            [sys.executable, str(REPO_DIR / "bench.py"), "--list-systems"],
-            capture_output=True,
-            text=True,
-            check=False,
+        # Verify GPU-only Roofline plot renders cleanly with probed/overridden GPU parameters
+        det_gpu = roofline.detect_system_profile(
+            cpu_brand="AMD EPYC 9654",
+            cpu_flags={"avx512f"},
+            physical_cores=32,
+            total_ram_gb=128.0,
+            gpu_name="NVIDIA GeForce RTX 5090",
+            gpu_count=1,
+            gpu_vram_gb=32.0,
+            run_probe=False,
+            peak_gpu_fp32_gflops_override=95000.0,
+            peak_gpu_bw_gbs_override=1600.0,
         )
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
-        self.assertIn("delftblue-compute-p1", res.stdout)
-        self.assertIn("delftblue-gpu-a100", res.stdout)
-        self.assertIn("laptop-ryzen7-pro-6850u", res.stdout)
-        self.assertIn("workstation-xeon-e5-2680v3", res.stdout)
+        gpu_rows = [
+            {"processor": "gpu-numba", "n_bodies": 10000, "wall_mean_s": 0.12},
+            {"processor": "gpu-numba", "n_bodies": 100000, "wall_mean_s": 1.85},
+        ]
+        for row in gpu_rows:
+            roofline.enrich_entry_with_roofline(row, det_gpu, n_timesteps=100)
+            self.assertEqual(row["gpu_model"], "NVIDIA GeForce RTX 5090")
+            self.assertGreater(row["roofline_ceiling_gflops"], 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_png = os.path.join(tmp, "rtx5090_roofline.png")
+            roofline.plot_roofline_results(
+                {"gpu-numba": gpu_rows},
+                det_gpu,
+                bench.PALETTE,
+                out_png,
+                n_timesteps=100,
+                dt=0.05,
+            )
+            self.assertTrue(os.path.isfile(out_png))
+            self.assertGreater(os.path.getsize(out_png), 0)
 
 
 if __name__ == "__main__":

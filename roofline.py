@@ -1,26 +1,18 @@
 """
-Roofline performance model and automatic hardware recognition for the
+Dynamic Roofline performance model and runtime hardware probing for the
 N-Body Simulation Framework (n-body-knows-the-trouble).
 
-Includes pre-configured architectural parameters for:
-  * Every node category of the TU Delft DelftBlue supercomputer:
-      - ``delftblue-compute-p1``     : Phase 1 standard CPU (2x Xeon Gold 6248R, 48C, DDR4-2933)
-      - ``delftblue-compute-p2``     : Phase 2 standard CPU (2x Xeon Gold 6448Y, 64C, DDR5-4800)
-      - ``delftblue-memory-a``       : High-memory Type A (2x Xeon Gold 6248R, 48C, 750 GB RAM)
-      - ``delftblue-memory-b``       : High-memory Type B (2x Xeon Gold 6248R, 48C, 1.5 TB RAM)
-      - ``delftblue-gpu-v100``       : Phase 1 GPU node (2x EPYC 7402 + 4x Tesla V100S 32GB)
-      - ``delftblue-gpu-a100``       : Phase 2 GPU node (2x Xeon Gold 6448Y + 4x A100 80GB)
-      - ``delftblue-gpu-a100-small`` : Phase 2 MIG slice (Xeon Gold 6448Y + A100 1g.10gb MIG)
-      - ``delftblue-visual``         : Visualization node (2x Xeon Gold 6226R + Quadro RTX 4000)
-      - ``delftblue-login``          : Login node (2x Xeon Gold 6226R, 32C, 384 GB RAM)
-  * User laptop & workstation:
-      - ``laptop-ryzen7-pro-6850u``       : AMD Ryzen 7 PRO 6850U (Zen 3+, 8C/16T, AVX2, LPDDR5-6400)
-      - ``workstation-xeon-e5-2680v3``    : Intel Xeon E5-2680 v3 (Haswell-EP, 12C/24T, AVX2, 4ch DDR4-2133)
-  * Dynamic fallback for any other workstation or VM based on runtime inspection.
+All hardware identification (CPU model, socket/core topology, ISA, clocks, RAM,
+GPU model, VRAM, compute capability, SM count) and Roofline ceilings (memory
+bandwidth in GB/s and peak compute throughput in GFLOP/s) are auto-detected and
+empirically probed at runtime before each benchmark — with zero hardcoded
+hardware presets.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import math
 import os
 import platform
@@ -28,7 +20,8 @@ import re
 import shutil
 import socket
 import subprocess
-from dataclasses import dataclass
+import sys
+import time
 from typing import Any
 
 import matplotlib
@@ -44,38 +37,51 @@ except ImportError:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-#  1. Hardware Profile Definitions
+#  1. Hardware Profile & Runtime Allocation Models
 # ═════════════════════════════════════════════════════════════════════════════
 
 @dataclass(frozen=True)
 class HardwareProfile:
-    """Architectural Roofline parameters for a compute node or workstation."""
+    """Auto-detected and empirically probed Roofline parameters for the current host."""
 
     system_id: str
     display_name: str
+    hostname: str
     cpu_model: str
     cpu_sockets: int
-    cpu_cores: int               # Total physical cores on the node / chip
+    cpu_cores: int                      # Total physical cores on the host
     base_clock_ghz: float
     boost_clock_ghz: float
-    isa: str                     # e.g. "AVX-512" or "AVX2"
-    fp64_flops_per_cycle: int    # Per core (32 for 2x512b FMA, 16 for 2x256b FMA)
-    fp32_flops_per_cycle: int    # Per core (64 for 2x512b FMA, 32 for 2x256b FMA)
+    isa: str                            # e.g. "AVX-512", "AVX2", "NEON/ASIMD"
+    fp64_flops_per_cycle: int           # Architectural FP64 FLOPs/cycle/core
+    fp32_flops_per_cycle: int           # Architectural FP32 FLOPs/cycle/core
     ram_gb: float
     memory_type: str
-    cpu_mem_bw_gbs: float        # Theoretical peak DRAM bandwidth (GB/s)
-    # Optional per-GPU accelerator specifications (single-device peak, matching 1-GPU solvers)
+    cpu_mem_bw_gbs: float               # Probed (or estimated) CPU DRAM bandwidth (GB/s)
+    cpu_probed_fp64_gflops: float = 0.0 # Empirically probed active-core FP64 peak (GFLOP/s)
+    cpu_probed_1core_fp64_gflops: float = 0.0  # Empirically probed 1-core FP64 peak (GFLOP/s)
+    cpu_probe_method: str = ""
+    # Single-GPU accelerator specifications (matching 1-GPU solvers)
     gpu_model: str | None = None
     gpu_count: int = 0
-    gpu_fp64_gflops: float = 0.0
-    gpu_fp32_gflops: float = 0.0
-    gpu_mem_bw_gbs: float = 0.0
     gpu_vram_gb: float = 0.0
+    gpu_sm_count: int = 0
+    gpu_compute_cap: str = ""
+    gpu_fp64_gflops: float = 0.0        # Empirically probed 1x GPU FP64 peak (GFLOP/s)
+    gpu_fp32_gflops: float = 0.0        # Empirically probed 1x GPU FP32 peak (GFLOP/s)
+    gpu_mem_bw_gbs: float = 0.0         # Empirically probed 1x GPU VRAM bandwidth (GB/s)
+    gpu_probe_method: str = ""
     notes: str = ""
 
     @property
-    def cpu_per_core_fp64_gflops(self) -> float:
+    def cpu_arch_per_core_fp64_gflops(self) -> float:
         return self.base_clock_ghz * self.fp64_flops_per_cycle
+
+    @property
+    def cpu_per_core_fp64_gflops(self) -> float:
+        if self.cpu_probed_1core_fp64_gflops > 0:
+            return self.cpu_probed_1core_fp64_gflops
+        return self.cpu_arch_per_core_fp64_gflops
 
     @property
     def cpu_per_core_boost_fp64_gflops(self) -> float:
@@ -83,15 +89,13 @@ class HardwareProfile:
 
     @property
     def cpu_peak_fp64_gflops(self) -> float:
-        return self.cpu_cores * self.cpu_per_core_fp64_gflops
+        if self.cpu_probed_fp64_gflops > 0:
+            return self.cpu_probed_fp64_gflops
+        return self.cpu_cores * self.cpu_arch_per_core_fp64_gflops
 
     @property
-    def cpu_boost_fp64_gflops(self) -> float:
-        return self.cpu_cores * self.cpu_per_core_boost_fp64_gflops
-
-    @property
-    def cpu_peak_fp32_gflops(self) -> float:
-        return self.cpu_cores * self.base_clock_ghz * self.fp32_flops_per_cycle
+    def cpu_arch_peak_fp64_gflops(self) -> float:
+        return self.cpu_cores * self.cpu_arch_per_core_fp64_gflops
 
     @property
     def cpu_ridge_fp64(self) -> float:
@@ -108,7 +112,7 @@ class HardwareProfile:
 
 @dataclass(frozen=True)
 class DetectedSystem:
-    """Resolved hardware profile together with runtime allocation details."""
+    """Resolved auto-detected hardware profile together with runtime allocation details."""
 
     profile: HardwareProfile
     detection_reason: str
@@ -117,6 +121,12 @@ class DetectedSystem:
     peak_cpu_fp64_gflops_override: float | None = None
     peak_gpu_bw_gbs_override: float | None = None
     peak_gpu_fp32_gflops_override: float | None = None
+
+    @property
+    def effective_cpu_1core_fp64_gflops(self) -> float:
+        if self.peak_cpu_fp64_gflops_override is not None:
+            return self.peak_cpu_fp64_gflops_override / max(1, self.active_cpu_cores)
+        return self.profile.cpu_per_core_fp64_gflops
 
     def effective_cpu_peak_fp64_gflops(self, solver_cores: int | None = None) -> float:
         """
@@ -128,13 +138,20 @@ class DetectedSystem:
             return self.peak_cpu_fp64_gflops_override
         avail = max(1, self.active_cpu_cores)
         used = avail if solver_cores is None else max(1, min(int(solver_cores), avail))
-        return used * self.profile.cpu_per_core_fp64_gflops
+
+        if self.profile.cpu_probed_fp64_gflops > 0:
+            one_core = self.profile.cpu_per_core_fp64_gflops
+            if used == 1:
+                return one_core
+            if used >= avail:
+                return self.profile.cpu_probed_fp64_gflops
+            return min(self.profile.cpu_probed_fp64_gflops, used * one_core)
+
+        return used * self.profile.cpu_arch_per_core_fp64_gflops
 
     @property
     def active_allocation_fp64_gflops(self) -> float:
-        if self.peak_cpu_fp64_gflops_override is not None:
-            return self.peak_cpu_fp64_gflops_override
-        return max(1, self.active_cpu_cores) * self.profile.cpu_per_core_fp64_gflops
+        return self.effective_cpu_peak_fp64_gflops(solver_cores=self.active_cpu_cores)
 
     @property
     def effective_gpu_fp32_gflops(self) -> float:
@@ -143,266 +160,149 @@ class DetectedSystem:
         return self.profile.gpu_fp32_gflops
 
     @property
+    def effective_gpu_fp64_gflops(self) -> float:
+        return self.profile.gpu_fp64_gflops
+
+    @property
     def effective_gpu_bw_gbs(self) -> float:
         if self.peak_gpu_bw_gbs_override is not None:
             return self.peak_gpu_bw_gbs_override
         return self.profile.gpu_mem_bw_gbs
 
+    def hardware_label(self, scope: str = "all") -> str:
+        """
+        Return a clean hardware descriptor string tailored to a plot or report scope
+        (``'gpu'``, ``'cpu'``, ``'mpi'``, or ``'all'``).
+        """
+        p = self.profile
+        cpu_tag = f"{p.cpu_model} ({self.active_cpu_cores}C, {p.isa})"
+        gpu_tag = None
+        if p.gpu_model:
+            if p.gpu_vram_gb > 0:
+                gpu_tag = f"{p.gpu_model} ({p.gpu_vram_gb:.0f} GB VRAM)"
+            else:
+                gpu_tag = p.gpu_model
 
-SYSTEM_PROFILES: dict[str, HardwareProfile] = {
-    # ── TU Delft DelftBlue Supercomputer Node Types ──────────────────────
-    "delftblue-compute-p1": HardwareProfile(
-        system_id="delftblue-compute-p1",
-        display_name="DelftBlue Phase 1 Compute Node (compute-p1)",
-        cpu_model="2x Intel Xeon Gold 6248R (Cascade Lake Refresh)",
-        cpu_sockets=2,
-        cpu_cores=48,
-        base_clock_ghz=3.0,
-        boost_clock_ghz=4.0,
-        isa="AVX-512",
-        fp64_flops_per_cycle=32,  # 2x 512-bit FMA units/core
-        fp32_flops_per_cycle=64,
-        ram_gb=192.0,
-        memory_type="12ch (2x6) DDR4-2933",
-        cpu_mem_bw_gbs=281.6,     # 12 * 2.9333 GT/s * 8 B
-        notes="218 standard Phase 1 CPU nodes (~185 GB usable RAM).",
-    ),
-    "delftblue-compute-p2": HardwareProfile(
-        system_id="delftblue-compute-p2",
-        display_name="DelftBlue Phase 2 Compute Node (compute-p2)",
-        cpu_model="2x Intel Xeon Gold 6448Y (Sapphire Rapids)",
-        cpu_sockets=2,
-        cpu_cores=64,
-        base_clock_ghz=2.1,
-        boost_clock_ghz=4.1,
-        isa="AVX-512",
-        fp64_flops_per_cycle=32,  # 2x 512-bit FMA units/core
-        fp32_flops_per_cycle=64,
-        ram_gb=256.0,
-        memory_type="16ch (2x8) DDR5-4800",
-        cpu_mem_bw_gbs=614.4,     # 16 * 4.8 GT/s * 8 B
-        notes="90 standard Phase 2 CPU nodes (~250 GB usable RAM).",
-    ),
-    "delftblue-memory-a": HardwareProfile(
-        system_id="delftblue-memory-a",
-        display_name="DelftBlue High-Memory Node Type A (memory, 750 GB)",
-        cpu_model="2x Intel Xeon Gold 6248R (Cascade Lake Refresh)",
-        cpu_sockets=2,
-        cpu_cores=48,
-        base_clock_ghz=3.0,
-        boost_clock_ghz=4.0,
-        isa="AVX-512",
-        fp64_flops_per_cycle=32,
-        fp32_flops_per_cycle=64,
-        ram_gb=768.0,
-        memory_type="12ch (2x6) DDR4-2933",
-        cpu_mem_bw_gbs=281.6,
-        notes="6 high-memory Type A nodes (~750 GB usable RAM).",
-    ),
-    "delftblue-memory-b": HardwareProfile(
-        system_id="delftblue-memory-b",
-        display_name="DelftBlue High-Memory Node Type B (memory, 1.5 TB)",
-        cpu_model="2x Intel Xeon Gold 6248R (Cascade Lake Refresh)",
-        cpu_sockets=2,
-        cpu_cores=48,
-        base_clock_ghz=3.0,
-        boost_clock_ghz=4.0,
-        isa="AVX-512",
-        fp64_flops_per_cycle=32,
-        fp32_flops_per_cycle=64,
-        ram_gb=1536.0,
-        memory_type="12ch (2x6) DDR4-2933",
-        cpu_mem_bw_gbs=281.6,
-        notes="4 high-memory Type B fat nodes (~1,500 GB usable RAM).",
-    ),
-    "delftblue-gpu-v100": HardwareProfile(
-        system_id="delftblue-gpu-v100",
-        display_name="DelftBlue Phase 1 GPU Node (gpu-v100)",
-        cpu_model="2x AMD EPYC 7402 (Rome / Zen 2)",
-        cpu_sockets=2,
-        cpu_cores=48,
-        base_clock_ghz=2.8,
-        boost_clock_ghz=3.35,
-        isa="AVX2",
-        fp64_flops_per_cycle=16,  # 2x 256-bit FMA units/core (no AVX-512 on Zen 2)
-        fp32_flops_per_cycle=32,
-        ram_gb=256.0,
-        memory_type="16ch (2x8) DDR4-3200",
-        cpu_mem_bw_gbs=409.6,     # 16 * 3.2 GT/s * 8 B
-        gpu_model="NVIDIA Tesla V100S PCIe 32GB",
-        gpu_count=4,
-        gpu_fp64_gflops=8200.0,   # 8.2 TFLOP/s FP64 per GPU
-        gpu_fp32_gflops=16400.0,  # 16.4 TFLOP/s FP32 per GPU
-        gpu_mem_bw_gbs=1134.0,    # 1,134 GB/s HBM2 per GPU
-        gpu_vram_gb=32.0,
-        notes="4x V100S 32GB per node; GPU ceilings reported per single GPU.",
-    ),
-    "delftblue-gpu-a100": HardwareProfile(
-        system_id="delftblue-gpu-a100",
-        display_name="DelftBlue Phase 2 GPU Node (gpu-a100)",
-        cpu_model="2x Intel Xeon Gold 6448Y (Sapphire Rapids)",
-        cpu_sockets=2,
-        cpu_cores=64,
-        base_clock_ghz=2.1,
-        boost_clock_ghz=4.1,
-        isa="AVX-512",
-        fp64_flops_per_cycle=32,
-        fp32_flops_per_cycle=64,
-        ram_gb=512.0,
-        memory_type="16ch (2x8) DDR5-4800",
-        cpu_mem_bw_gbs=614.4,
-        gpu_model="NVIDIA A100 80GB PCIe",
-        gpu_count=4,
-        gpu_fp64_gflops=9700.0,   # 9.7 TFLOP/s FP64 per GPU
-        gpu_fp32_gflops=19500.0,  # 19.5 TFLOP/s FP32 per GPU
-        gpu_mem_bw_gbs=1935.0,    # 1,935 GB/s HBM2e per GPU
-        gpu_vram_gb=80.0,
-        notes="4x A100 80GB per node; GPU ceilings reported per single GPU.",
-    ),
-    "delftblue-gpu-a100-small": HardwareProfile(
-        system_id="delftblue-gpu-a100-small",
-        display_name="DelftBlue MIG GPU Slice (gpu-a100-small, 1g.10gb)",
-        cpu_model="2x Intel Xeon Gold 6448Y (Sapphire Rapids host)",
-        cpu_sockets=2,
-        cpu_cores=64,
-        base_clock_ghz=2.1,
-        boost_clock_ghz=4.1,
-        isa="AVX-512",
-        fp64_flops_per_cycle=32,
-        fp32_flops_per_cycle=64,
-        ram_gb=512.0,
-        memory_type="16ch (2x8) DDR5-4800",
-        cpu_mem_bw_gbs=614.4,
-        gpu_model="NVIDIA A100 MIG 1g.10gb (14 SMs)",
-        gpu_count=1,
-        gpu_fp64_gflops=1257.4,   # 14/108 SMs of 9.7 TFLOP/s
-        gpu_fp32_gflops=2527.8,   # 14/108 SMs of 19.5 TFLOP/s
-        gpu_mem_bw_gbs=241.9,     # 1/8 HBM2e controllers of 1,935 GB/s
-        gpu_vram_gb=10.0,
-        notes="MIG-partitioned A100 slice (14 of 108 SMs, 10 GB VRAM).",
-    ),
-    "delftblue-visual": HardwareProfile(
-        system_id="delftblue-visual",
-        display_name="DelftBlue Visualization Node (visual)",
-        cpu_model="2x Intel Xeon Gold 6226R (Cascade Lake Refresh)",
-        cpu_sockets=2,
-        cpu_cores=32,
-        base_clock_ghz=2.9,
-        boost_clock_ghz=3.9,
-        isa="AVX-512",
-        fp64_flops_per_cycle=32,
-        fp32_flops_per_cycle=64,
-        ram_gb=192.0,
-        memory_type="12ch (2x6) DDR4-2933",
-        cpu_mem_bw_gbs=281.6,
-        gpu_model="NVIDIA Quadro RTX 4000 (8GB)",
-        gpu_count=1,
-        gpu_fp64_gflops=221.9,    # 1/32 of FP32 on Turing TU104
-        gpu_fp32_gflops=7100.0,   # 7.1 TFLOP/s FP32
-        gpu_mem_bw_gbs=416.0,     # 416 GB/s GDDR6
-        gpu_vram_gb=8.0,
-        notes="Interactive Open OnDemand visualization nodes (visual01/visual02).",
-    ),
-    "delftblue-login": HardwareProfile(
-        system_id="delftblue-login",
-        display_name="DelftBlue Login Node (login01-04)",
-        cpu_model="2x Intel Xeon Gold 6226R (Cascade Lake Refresh)",
-        cpu_sockets=2,
-        cpu_cores=32,
-        base_clock_ghz=2.9,
-        boost_clock_ghz=3.9,
-        isa="AVX-512",
-        fp64_flops_per_cycle=32,
-        fp32_flops_per_cycle=64,
-        ram_gb=384.0,
-        memory_type="12ch (2x6) DDR4-2933",
-        cpu_mem_bw_gbs=281.6,
-        notes="4 shared login nodes (384 GB RAM, no dedicated compute GPU).",
-    ),
-
-    # ── User Laptop & Workstation ────────────────────────────────────────
-    "laptop-ryzen7-pro-6850u": HardwareProfile(
-        system_id="laptop-ryzen7-pro-6850u",
-        display_name="Laptop (AMD Ryzen 7 PRO 6850U)",
-        cpu_model="AMD Ryzen 7 PRO 6850U with Radeon Graphics (Zen 3+)",
-        cpu_sockets=1,
-        cpu_cores=8,
-        base_clock_ghz=2.7,
-        boost_clock_ghz=4.7,
-        isa="AVX2",
-        fp64_flops_per_cycle=16,  # 2x 256-bit FMA units/core
-        fp32_flops_per_cycle=32,
-        ram_gb=16.0,
-        memory_type="Dual-channel (128-bit) LPDDR5-6400 / DDR5-4800",
-        cpu_mem_bw_gbs=102.4,     # 128-bit LPDDR5-6400 = 102.4 GB/s (DDR5-4800 = 76.8 GB/s)
-        notes="8C/16T Zen 3+ mobile processor (102.4 GB/s LPDDR5-6400; 76.8 GB/s if DDR5-4800).",
-    ),
-    "workstation-xeon-e5-2680v3": HardwareProfile(
-        system_id="workstation-xeon-e5-2680v3",
-        display_name="Workstation (Intel Xeon E5-2680 v3)",
-        cpu_model="Intel Xeon E5-2680 v3 (Haswell-EP)",
-        cpu_sockets=1,
-        cpu_cores=12,
-        base_clock_ghz=2.5,
-        boost_clock_ghz=3.3,
-        isa="AVX2",
-        fp64_flops_per_cycle=16,  # 2x 256-bit FMA units/core (Ports 0 & 1)
-        fp32_flops_per_cycle=32,
-        ram_gb=80.0,
-        memory_type="Quad-channel (4ch) DDR4-2133",
-        cpu_mem_bw_gbs=68.0,      # Intel ARK max memory bandwidth: 68 GB/s (4 * 2.1333 GT/s * 8 B = 68.27 GB/s)
-        gpu_model="NVIDIA T400 (2GB)",
-        gpu_count=1,
-        gpu_fp64_gflops=34.2,     # 1/32 of FP32 on Turing TU117
-        gpu_fp32_gflops=1094.0,   # 1.094 TFLOP/s FP32 (384 CUDA cores)
-        gpu_mem_bw_gbs=80.0,      # 80 GB/s GDDR6 (64-bit)
-        gpu_vram_gb=2.0,
-        notes="12C/24T Haswell-EP (30 MB L3, 120 W TDP); Intel ARK theoretical peak: 480.0 GFLOP/s FP64 base (633.6 boost), 68 GB/s 4ch DDR4-2133.",
-    ),
-}
+        if scope == "gpu" and gpu_tag:
+            return gpu_tag
+        if scope in ("cpu", "mpi"):
+            return cpu_tag
+        if gpu_tag:
+            return f"{gpu_tag} | {p.cpu_model} ({self.active_cpu_cores}C)"
+        return cpu_tag
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-#  2. Runtime Hardware Probe & Automatic System Recognition
+#  2. Dynamic Hardware Inspection & Empirical Roofline Microbenchmarks
 # ═════════════════════════════════════════════════════════════════════════════
 
-def _probe_cpu_info() -> tuple[str, set[str], int | None]:
+def _clean_cpu_model(raw: str) -> str:
+    """Normalize OS CPU brand strings for clean titles and specs."""
+    s = (raw or "").strip()
+    if not s:
+        return "Unknown CPU"
+    s = re.sub(r"\(R\)|\(TM\)|\(C\)", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bCPU\b", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or "Unknown CPU"
+
+
+def _clean_gpu_model(raw: str | None) -> str | None:
+    """Normalize GPU model strings (stripping nvidia-smi index/UUID wrappers)."""
+    if not raw:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    # Strip "GPU 0: <name> (UUID: ...)" from `nvidia-smi -L`
+    first = s.split("|")[0].strip()
+    first = re.sub(r"^GPU\s*\d+\s*:\s*", "", first, flags=re.IGNORECASE)
+    first = re.sub(r"\s*\(UUID:[^)]*\)", "", first, flags=re.IGNORECASE)
+    first = re.sub(r"\s+", " ", first).strip()
+    return first or None
+
+
+def _slugify(text: str) -> str:
+    """Convert a hardware model string into a compact filesystem/CSV-safe slug."""
+    s = text.lower()
+    s = re.sub(r"@\s*[0-9.]+\s*ghz", "", s)
+    s = re.sub(r"with\s+.*graphics", "", s)
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s or "unknown"
+
+
+def _build_system_id_and_display_name(
+    cpu_model: str,
+    gpu_model: str | None,
+) -> tuple[str, str]:
+    """Derive clean ``(system_id, display_name)`` directly from detected hardware."""
+    cpu_short = re.sub(r"\s*@\s*[0-9.]+\s*GHz", "", cpu_model, flags=re.IGNORECASE).strip()
+    cpu_short = re.sub(r"\s+with\s+.*Graphics$", "", cpu_short, flags=re.IGNORECASE).strip()
+    cpu_slug = _slugify(cpu_short)
+
+    if gpu_model:
+        gpu_slug = _slugify(gpu_model)
+        system_id = f"{gpu_slug}_{cpu_slug}"
+        display_name = f"{gpu_model} + {cpu_short}"
+    else:
+        system_id = cpu_slug
+        display_name = cpu_short
+
+    return system_id, display_name
+
+
+def _probe_cpu_info() -> tuple[str, set[str], int, int]:
     """
-    Read CPU model string, instruction flags, and physical core count from
-    the OS (/proc/cpuinfo on Linux, sysctl/platform elsewhere).
+    Read CPU model string, instruction flags, physical core count, and socket
+    count from the OS (/proc/cpuinfo on Linux, sysctl on macOS, platform fallback).
     """
     brand = ""
     flags: set[str] = set()
     phys_pairs: set[tuple[str, str]] = set()
+    socket_ids: set[str] = set()
     cpu_cores_field: int | None = None
 
     if os.path.isfile("/proc/cpuinfo"):
         try:
             with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
                 cur_phys = "0"
-                cur_core = None
                 for raw in f:
                     if ":" not in raw:
                         continue
                     k, v = [p.strip() for p in raw.split(":", 1)]
                     kl = k.lower()
-                    if kl == "model name" and not brand:
-                        brand = v
-                    elif kl == "flags" and not flags:
+                    if kl in ("model name", "hardware", "processor") and not brand:
+                        if kl != "processor" or not v.isdigit():
+                            brand = v
+                    elif kl in ("flags", "features") and not flags:
                         flags = set(v.lower().split())
                     elif kl == "physical id":
                         cur_phys = v
+                        socket_ids.add(v)
                     elif kl == "core id":
-                        cur_core = v
-                        phys_pairs.add((cur_phys, cur_core))
+                        phys_pairs.add((cur_phys, v))
                     elif kl == "cpu cores" and cpu_cores_field is None and v.isdigit():
                         cpu_cores_field = int(v)
         except OSError:
             pass
 
-    if not brand:
-        brand = platform.processor() or "Unknown CPU"
+    if not brand and platform.system() == "Darwin":
+        try:
+            res = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            brand = res.stdout.strip()
+        except Exception:
+            pass
 
+    if not brand:
+        brand = platform.processor() or platform.machine() or "Unknown CPU"
+
+    sockets = max(1, len(socket_ids))
     phys_cores: int | None = None
     if _HAS_PSUTIL:
         try:
@@ -413,15 +313,78 @@ def _probe_cpu_info() -> tuple[str, set[str], int | None]:
         if phys_pairs:
             phys_cores = len(phys_pairs)
         elif cpu_cores_field:
-            phys_cores = cpu_cores_field
+            phys_cores = cpu_cores_field * sockets
         else:
             phys_cores = os.cpu_count() or 1
 
-    return brand, flags, phys_cores
+    return _clean_cpu_model(brand), flags, max(1, int(phys_cores)), sockets
+
+
+def _probe_cpu_clocks_ghz(cpu_model: str) -> tuple[float, float]:
+    """Probe CPU base and max boost frequencies in GHz from OS interfaces."""
+    base_ghz: float | None = None
+    boost_ghz: float | None = None
+
+    # Linux sysfs cpufreq (kHz)
+    for sysfs_path, target in (
+        ("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency", "base"),
+        ("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "boost"),
+        ("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "boost"),
+    ):
+        if os.path.isfile(sysfs_path):
+            try:
+                khz = float(open(sysfs_path, "r", encoding="utf-8").read().strip())
+                if khz > 400_000:
+                    ghz = round(khz / 1_000_000.0, 2)
+                    if target == "base" and base_ghz is None:
+                        base_ghz = ghz
+                    elif target == "boost" and boost_ghz is None:
+                        boost_ghz = ghz
+            except (OSError, ValueError):
+                pass
+
+    if _HAS_PSUTIL:
+        try:
+            freq = psutil.cpu_freq()
+            if freq:
+                if boost_ghz is None and freq.max and freq.max > 400:
+                    boost_ghz = round(freq.max / 1000.0, 2)
+                if base_ghz is None and freq.current and freq.current > 400:
+                    base_ghz = round(freq.current / 1000.0, 2)
+        except Exception:
+            pass
+
+    m = re.search(r"@\s*([0-9]+(?:\.[0-9]+)?)\s*GHz", cpu_model, flags=re.IGNORECASE)
+    if m:
+        base_ghz = float(m.group(1))
+
+    if base_ghz is None and boost_ghz is not None:
+        base_ghz = boost_ghz
+    if base_ghz is None:
+        base_ghz = 2.5
+    if boost_ghz is None or boost_ghz < base_ghz:
+        boost_ghz = base_ghz
+
+    return base_ghz, boost_ghz
+
+
+def _infer_isa_and_flops_per_cycle(flags: set[str]) -> tuple[str, int, int]:
+    """Infer SIMD ISA label and architectural (FP64, FP32) FLOPs/cycle/core."""
+    if any(f.startswith("avx512") for f in flags):
+        return "AVX-512", 32, 64
+    if "avx2" in flags:
+        if "fma" in flags or "fma3" in flags or not flags:
+            return "AVX2", 16, 32
+        return "AVX2", 8, 16
+    if "avx" in flags:
+        return "AVX", 8, 16
+    if "asimd" in flags or "neon" in flags or platform.machine().lower() in ("arm64", "aarch64"):
+        return "NEON/ASIMD", 4, 8
+    return "SSE2/Scalar", 4, 8
 
 
 def _probe_total_ram_gb() -> float:
-    """Return total system RAM in GiB/GB."""
+    """Return total system RAM in GiB."""
     if _HAS_PSUTIL:
         try:
             return float(psutil.virtual_memory().total / (1024 ** 3))
@@ -439,20 +402,72 @@ def _probe_total_ram_gb() -> float:
     return 0.0
 
 
-def _probe_gpu_name() -> str | None:
-    """Return attached NVIDIA GPU model string (including MIG profile if active), or None."""
+def _probe_gpu_info() -> dict[str, Any]:
+    """
+    Dynamically inspect attached NVIDIA GPU(s) via PyTorch CUDA, Numba CUDA,
+    and/or ``nvidia-smi``.
+    """
+    info: dict[str, Any] = {
+        "gpu_model": None,
+        "gpu_count": 0,
+        "gpu_vram_gb": 0.0,
+        "gpu_sm_count": 0,
+        "gpu_compute_cap": "",
+    }
+
+    # 1. PyTorch CUDA device properties
     try:
         import torch
         if torch.cuda.is_available():
-            return str(torch.cuda.get_device_name(0))
+            count = int(torch.cuda.device_count())
+            if count > 0:
+                props = torch.cuda.get_device_properties(0)
+                info["gpu_model"] = _clean_gpu_model(str(props.name))
+                info["gpu_count"] = count
+                info["gpu_vram_gb"] = float(props.total_memory) / (1024 ** 3)
+                info["gpu_sm_count"] = int(getattr(props, "multi_processor_count", 0))
+                info["gpu_compute_cap"] = f"{props.major}.{props.minor}"
     except Exception:
         pass
 
+    # 2. Numba CUDA device properties (fills gaps if PyTorch CUDA is unavailable)
+    if not info["gpu_model"] or info["gpu_sm_count"] == 0 or info["gpu_vram_gb"] <= 0:
+        try:
+            from numba import cuda
+            if cuda.is_available():
+                gpus = list(cuda.gpus)
+                if gpus:
+                    dev = cuda.get_current_device()
+                    raw_name = dev.name.decode() if isinstance(dev.name, bytes) else str(dev.name)
+                    if not info["gpu_model"]:
+                        info["gpu_model"] = _clean_gpu_model(raw_name)
+                    if info["gpu_count"] == 0:
+                        info["gpu_count"] = len(gpus)
+                    if info["gpu_sm_count"] == 0:
+                        info["gpu_sm_count"] = int(getattr(dev, "MULTIPROCESSOR_COUNT", 0))
+                    if not info["gpu_compute_cap"]:
+                        cc = getattr(dev, "compute_capability", None)
+                        if cc:
+                            info["gpu_compute_cap"] = f"{cc[0]}.{cc[1]}"
+                    if info["gpu_vram_gb"] <= 0:
+                        try:
+                            _, total_mem = cuda.current_context().get_memory_info()
+                            info["gpu_vram_gb"] = float(total_mem) / (1024 ** 3)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+    # 3. nvidia-smi fallback / supplement
     nvidia_smi = shutil.which("nvidia-smi")
-    if nvidia_smi:
+    if nvidia_smi and (not info["gpu_model"] or info["gpu_vram_gb"] <= 0 or info["gpu_count"] == 0):
         try:
             res = subprocess.run(
-                [nvidia_smi, "-L"],
+                [
+                    nvidia_smi,
+                    "--query-gpu=name,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -460,10 +475,20 @@ def _probe_gpu_name() -> str | None:
             )
             lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
             if lines:
-                return " | ".join(lines)
+                parts = [p.strip() for p in lines[0].split(",")]
+                if not info["gpu_model"] and parts:
+                    info["gpu_model"] = _clean_gpu_model(parts[0])
+                if info["gpu_count"] == 0:
+                    info["gpu_count"] = len(lines)
+                if info["gpu_vram_gb"] <= 0 and len(parts) >= 2:
+                    try:
+                        info["gpu_vram_gb"] = float(parts[1]) / 1024.0
+                    except ValueError:
+                        pass
         except Exception:
             pass
-    return None
+
+    return info
 
 
 def _detect_allocated_cores(
@@ -484,196 +509,531 @@ def _detect_allocated_cores(
     return max(1, os_physical_cores)
 
 
+def _probe_cpu_1core_dgemm_gflops() -> float:
+    """
+    Measure single-core FP64 DGEMM throughput (GFLOP/s) in an isolated
+    single-threaded BLAS subprocess so thread-pool env vars take effect cleanly.
+    """
+    snippet = (
+        "import time, numpy as np; "
+        "M = 512; "
+        "a = np.ones((M, M), dtype=np.float64) * 1.001; "
+        "b = np.ones((M, M), dtype=np.float64) * 0.999; "
+        "_ = a @ b; "
+        "best = 0.0; "
+        "flops = 2.0 * M * M * M; "
+        "for _ in range(3): "
+        "    t0 = time.perf_counter(); "
+        "    _ = a @ b; "
+        "    dt = time.perf_counter() - t0; "
+        "    best = max(best, flops / max(dt, 1e-9) / 1e9); "
+        "print(f'{best:.6f}')"
+    )
+    env = os.environ.copy()
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        env[var] = "1"
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", snippet],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if lines:
+            return max(0.0, float(lines[-1]))
+    except Exception:
+        pass
+    return 0.0
+
+
+def probe_cpu_roofline(
+    active_cores: int,
+    total_ram_gb: float = 16.0,
+) -> tuple[float, float, float, str]:
+    """
+    Empirically probe CPU Roofline parameters before benchmarking:
+      - Sustained DRAM bandwidth (GB/s) via single- and multi-threaded STREAM Copy
+        over buffers sized to exceed L3 cache.
+      - Peak FP64 compute throughput (GFLOP/s) via BLAS DGEMM (active allocation
+        and 1-core).
+
+    Returns ``(dram_bw_gbs, active_fp64_gflops, one_core_fp64_gflops, method_desc)``.
+    """
+    # 1. Empirical DRAM bandwidth probe (STREAM Copy: 2 * array_bytes transferred)
+    ram_mb = max(512.0, total_ram_gb * 1024.0) if total_ram_gb > 0 else 4096.0
+    arr_mb = min(64.0, max(8.0, ram_mb * 0.01))
+    n_elems = int((arr_mb * 1024 * 1024) // 8)
+    src = np.ones(n_elems, dtype=np.float64)
+    dst = np.empty_like(src)
+    bytes_per_copy = 2.0 * src.nbytes
+
+    # Warm up page tables and caches
+    np.copyto(dst, src)
+
+    best_bw_gbs = 0.0
+    for _ in range(3):
+        t0 = time.perf_counter()
+        np.copyto(dst, src)
+        dt = time.perf_counter() - t0
+        if dt > 0:
+            best_bw_gbs = max(best_bw_gbs, (bytes_per_copy / dt) / 1e9)
+
+    n_threads = min(max(1, active_cores), 16)
+    if n_threads > 1:
+        chunk = n_elems // n_threads
+        slices = [
+            (
+                dst[i * chunk : (i + 1) * chunk if i < n_threads - 1 else n_elems],
+                src[i * chunk : (i + 1) * chunk if i < n_threads - 1 else n_elems],
+            )
+            for i in range(n_threads)
+        ]
+
+        def _copy_chunk(pair: tuple[np.ndarray, np.ndarray]) -> None:
+            np.copyto(pair[0], pair[1])
+
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            list(pool.map(_copy_chunk, slices))  # warmup
+            for _ in range(3):
+                t0 = time.perf_counter()
+                list(pool.map(_copy_chunk, slices))
+                dt = time.perf_counter() - t0
+                if dt > 0:
+                    best_bw_gbs = max(best_bw_gbs, (bytes_per_copy / dt) / 1e9)
+
+    del src, dst
+
+    # 2. Empirical FP64 compute probe (BLAS DGEMM: 2 * M^3 FLOPs)
+    m = 1024 if active_cores >= 4 else 768
+    a = np.ones((m, m), dtype=np.float64) * 1.001
+    b = np.ones((m, m), dtype=np.float64) * 0.999
+    flops = 2.0 * m * m * m
+    _ = a @ b  # warmup
+
+    best_active_gflops = 0.0
+    for _ in range(3):
+        t0 = time.perf_counter()
+        _ = a @ b
+        dt = time.perf_counter() - t0
+        if dt > 0:
+            best_active_gflops = max(best_active_gflops, (flops / dt) / 1e9)
+    del a, b
+
+    if active_cores <= 1:
+        one_core_gflops = best_active_gflops
+    else:
+        probed_1c = _probe_cpu_1core_dgemm_gflops()
+        if probed_1c > 0:
+            one_core_gflops = min(probed_1c, best_active_gflops)
+        else:
+            one_core_gflops = best_active_gflops / max(1, active_cores)
+
+    method = f"DGEMM (M={m}) + {n_threads}T STREAM Copy ({int(arr_mb)} MB/buf)"
+    return float(best_bw_gbs), float(best_active_gflops), float(one_core_gflops), method
+
+
+def _probe_gpu_roofline_pytorch(gpu_vram_gb: float) -> tuple[float, float, float, str] | None:
+    """Empirical GPU VRAM BW and FP32/FP64 compute probe using PyTorch CUDA."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+    except Exception:
+        return None
+
+    bw_gbs = 0.0
+    fp32_gflops = 0.0
+    fp64_gflops = 0.0
+
+    # 1. VRAM Bandwidth (STREAM Copy: 2 * nbytes)
+    vram_mb = (gpu_vram_gb * 1024.0) if gpu_vram_gb > 0 else 4096.0
+    buf_mb = min(128.0, max(16.0, vram_mb * 0.06))
+    n_elems = int((buf_mb * 1024 * 1024) // 4)
+    try:
+        src = torch.ones(n_elems, dtype=torch.float32, device="cuda")
+        dst = torch.empty_like(src)
+        bytes_per_copy = 2.0 * src.element_size() * src.nelement()
+        for _ in range(3):
+            dst.copy_(src)
+        torch.cuda.synchronize()
+
+        for _ in range(6):
+            t0 = time.perf_counter()
+            dst.copy_(src)
+            torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            if dt > 0:
+                bw_gbs = max(bw_gbs, (bytes_per_copy / dt) / 1e9)
+        del src, dst
+    except Exception:
+        pass
+
+    # 2. FP32 CUDA-core Compute Peak (TF32 disabled so it measures IEEE FP32, not Tensor Cores)
+    prev_tf32 = None
+    has_tf32_attr = hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul")
+    if has_tf32_attr:
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        m32 = 4096 if vram_mb >= 6144 else 2048
+        a32 = torch.ones((m32, m32), dtype=torch.float32, device="cuda") * 1.001
+        b32 = torch.ones((m32, m32), dtype=torch.float32, device="cuda") * 0.999
+        flops32 = 2.0 * m32 * m32 * m32
+        for _ in range(2):
+            _ = torch.matmul(a32, b32)
+        torch.cuda.synchronize()
+
+        for _ in range(5):
+            t0 = time.perf_counter()
+            _ = torch.matmul(a32, b32)
+            torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            if dt > 0:
+                fp32_gflops = max(fp32_gflops, (flops32 / dt) / 1e9)
+        del a32, b32
+    except Exception:
+        pass
+    finally:
+        if has_tf32_attr and prev_tf32 is not None:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+    # 3. FP64 Compute Peak
+    try:
+        m64 = 2048 if vram_mb >= 8192 else 1024
+        a64 = torch.ones((m64, m64), dtype=torch.float64, device="cuda") * 1.001
+        b64 = torch.ones((m64, m64), dtype=torch.float64, device="cuda") * 0.999
+        flops64 = 2.0 * m64 * m64 * m64
+        _ = torch.matmul(a64, b64)
+        torch.cuda.synchronize()
+
+        for _ in range(3):
+            t0 = time.perf_counter()
+            _ = torch.matmul(a64, b64)
+            torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            if dt > 0:
+                fp64_gflops = max(fp64_gflops, (flops64 / dt) / 1e9)
+        del a64, b64
+    except Exception:
+        pass
+
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+    if bw_gbs <= 0 and fp32_gflops <= 0:
+        return None
+    return bw_gbs, fp32_gflops, fp64_gflops, f"PyTorch CUDA GEMM (FP32 non-TF32) + Copy ({int(buf_mb)} MB)"
+
+
+def _probe_gpu_roofline_numba(
+    gpu_vram_gb: float,
+    gpu_sm_count: int = 0,
+) -> tuple[float, float, float, str] | None:
+    """Empirical GPU VRAM BW and FP32/FP64 FMA compute probe using Numba CUDA."""
+    try:
+        from numba import cuda, float32, float64
+        if not cuda.is_available():
+            return None
+    except Exception:
+        return None
+
+    bw_gbs = 0.0
+    fp32_gflops = 0.0
+    fp64_gflops = 0.0
+    vram_mb = (gpu_vram_gb * 1024.0) if gpu_vram_gb > 0 else 4096.0
+    buf_mb = min(128.0, max(16.0, vram_mb * 0.06))
+
+    # 1. VRAM Bandwidth (STREAM Copy kernel)
+    try:
+        n_elems = int((buf_mb * 1024 * 1024) // 4)
+        src = cuda.to_device(np.ones(n_elems, dtype=np.float32))
+        dst = cuda.device_array(n_elems, dtype=np.float32)
+
+        @cuda.jit
+        def _copy_kernel(a, b):
+            idx = cuda.grid(1)
+            if idx < a.size:
+                b[idx] = a[idx]
+
+        tpb = 256
+        bpg = (n_elems + tpb - 1) // tpb
+        bytes_per_copy = 2.0 * n_elems * 4.0
+
+        _copy_kernel[bpg, tpb](src, dst)
+        cuda.synchronize()
+        for _ in range(5):
+            t0 = time.perf_counter()
+            _copy_kernel[bpg, tpb](src, dst)
+            cuda.synchronize()
+            dt = time.perf_counter() - t0
+            if dt > 0:
+                bw_gbs = max(bw_gbs, (bytes_per_copy / dt) / 1e9)
+        del src, dst
+    except Exception:
+        pass
+
+    # 2. FP32 FMA Peak kernel (8 independent accumulators per thread)
+    try:
+        sms = gpu_sm_count if gpu_sm_count > 0 else 32
+        tpb = 256
+        bpg = max(64, sms * 16)
+        n_threads = bpg * tpb
+        iters = 2048
+        inp = cuda.to_device(np.full(n_threads, 0.999999, dtype=np.float32))
+        out = cuda.device_array(n_threads, dtype=np.float32)
+
+        @cuda.jit(fastmath=True)
+        def _fma_fp32_kernel(x, y):
+            idx = cuda.grid(1)
+            if idx < x.size:
+                b = x[idx]
+                c = float32(1e-6)
+                a0 = b
+                a1 = b + c
+                a2 = b + float32(2e-6)
+                a3 = b + float32(3e-6)
+                a4 = b + float32(4e-6)
+                a5 = b + float32(5e-6)
+                a6 = b + float32(6e-6)
+                a7 = b + float32(7e-6)
+                for _ in range(iters):
+                    a0 = a0 * b + c
+                    a1 = a1 * b + c
+                    a2 = a2 * b + c
+                    a3 = a3 * b + c
+                    a4 = a4 * b + c
+                    a5 = a5 * b + c
+                    a6 = a6 * b + c
+                    a7 = a7 * b + c
+                y[idx] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
+
+        flops32 = float(n_threads) * float(iters) * 16.0  # 8 FMAs * 2 FLOPs
+        _fma_fp32_kernel[bpg, tpb](inp, out)
+        cuda.synchronize()
+        for _ in range(5):
+            t0 = time.perf_counter()
+            _fma_fp32_kernel[bpg, tpb](inp, out)
+            cuda.synchronize()
+            dt = time.perf_counter() - t0
+            if dt > 0:
+                fp32_gflops = max(fp32_gflops, (flops32 / dt) / 1e9)
+        del inp, out
+    except Exception:
+        pass
+
+    # 3. FP64 FMA Peak kernel
+    try:
+        sms = gpu_sm_count if gpu_sm_count > 0 else 32
+        tpb = 256
+        bpg = max(32, sms * 8)
+        n_threads = bpg * tpb
+        iters64 = 512
+        inp64 = cuda.to_device(np.full(n_threads, 0.999999, dtype=np.float64))
+        out64 = cuda.device_array(n_threads, dtype=np.float64)
+
+        @cuda.jit
+        def _fma_fp64_kernel(x, y):
+            idx = cuda.grid(1)
+            if idx < x.size:
+                b = x[idx]
+                c = float64(1e-9)
+                a0 = b
+                a1 = b + c
+                a2 = b + float64(2e-9)
+                a3 = b + float64(3e-9)
+                for _ in range(iters64):
+                    a0 = a0 * b + c
+                    a1 = a1 * b + c
+                    a2 = a2 * b + c
+                    a3 = a3 * b + c
+                y[idx] = a0 + a1 + a2 + a3
+
+        flops64 = float(n_threads) * float(iters64) * 8.0  # 4 FMAs * 2 FLOPs
+        _fma_fp64_kernel[bpg, tpb](inp64, out64)
+        cuda.synchronize()
+        for _ in range(3):
+            t0 = time.perf_counter()
+            _fma_fp64_kernel[bpg, tpb](inp64, out64)
+            cuda.synchronize()
+            dt = time.perf_counter() - t0
+            if dt > 0:
+                fp64_gflops = max(fp64_gflops, (flops64 / dt) / 1e9)
+        del inp64, out64
+    except Exception:
+        pass
+
+    if bw_gbs <= 0 and fp32_gflops <= 0:
+        return None
+    return bw_gbs, fp32_gflops, fp64_gflops, f"Numba CUDA FMA + Copy ({int(buf_mb)} MB)"
+
+
+def probe_gpu_roofline(
+    gpu_vram_gb: float = 0.0,
+    gpu_sm_count: int = 0,
+) -> tuple[float, float, float, str]:
+    """
+    Empirically probe single-GPU VRAM bandwidth (GB/s) and FP32/FP64 compute
+    peak (GFLOP/s) using PyTorch CUDA or Numba CUDA.
+    """
+    res = _probe_gpu_roofline_pytorch(gpu_vram_gb)
+    if res is not None:
+        return res
+    res = _probe_gpu_roofline_numba(gpu_vram_gb, gpu_sm_count=gpu_sm_count)
+    if res is not None:
+        return res
+    return 0.0, 0.0, 0.0, "unavailable (no CUDA runtime)"
+
+
 def detect_system_profile(
-    override: str = "auto",
     *,
     cpu_brand: str | None = None,
     cpu_flags: set[str] | None = None,
     physical_cores: int | None = None,
+    cpu_sockets: int | None = None,
+    base_clock_ghz: float | None = None,
+    boost_clock_ghz: float | None = None,
     total_ram_gb: float | None = None,
     gpu_name: str | None = None,
+    gpu_count: int | None = None,
+    gpu_vram_gb: float | None = None,
+    gpu_sm_count: int | None = None,
+    gpu_compute_cap: str | None = None,
     hostname: str | None = None,
     environ: dict[str, str] | None = None,
+    probe_cpu: bool = True,
+    probe_gpu: bool = True,
+    run_probe: bool = True,
     peak_cpu_fp64_gflops_override: float | None = None,
     peak_cpu_bw_gbs_override: float | None = None,
     peak_gpu_fp32_gflops_override: float | None = None,
     peak_gpu_bw_gbs_override: float | None = None,
 ) -> DetectedSystem:
     """
-    Automatically identify which DelftBlue node type or local laptop/workstation
-    the benchmark is executing on and return its Roofline hardware parameters.
+    Dynamically detect the current host's CPU and GPU hardware and empirically
+    probe its Roofline parameters (memory bandwidth and compute ceilings).
+
+    No hardcoded hardware presets are used.
     """
     env = dict(environ if environ is not None else os.environ)
-    probed_brand, probed_flags, probed_cores = _probe_cpu_info()
+    probed_brand, probed_flags, probed_cores, probed_sockets = _probe_cpu_info()
 
-    brand = cpu_brand if cpu_brand is not None else probed_brand
+    brand = _clean_cpu_model(cpu_brand) if cpu_brand is not None else probed_brand
     flags = cpu_flags if cpu_flags is not None else probed_flags
-    phys_cores = int(physical_cores if physical_cores is not None else (probed_cores or 1))
+    phys_cores = max(1, int(physical_cores if physical_cores is not None else probed_cores))
+    sockets = max(1, int(cpu_sockets if cpu_sockets is not None else probed_sockets))
     ram_gb = float(total_ram_gb if total_ram_gb is not None else _probe_total_ram_gb())
-    gpu = gpu_name if gpu_name is not None else _probe_gpu_name()
-    host = (hostname if hostname is not None else socket.getfqdn()).lower()
-    short_host = host.split(".")[0]
 
+    probed_base_ghz, probed_boost_ghz = _probe_cpu_clocks_ghz(brand)
+    eff_base_ghz = float(base_clock_ghz) if base_clock_ghz is not None else probed_base_ghz
+    eff_boost_ghz = float(boost_clock_ghz) if boost_clock_ghz is not None else max(eff_base_ghz, probed_boost_ghz)
+
+    isa, fp64_fpc, fp32_fpc = _infer_isa_and_flops_per_cycle(flags)
     active_cores = _detect_allocated_cores(phys_cores, env)
 
-    def _wrap(prof: HardwareProfile, reason: str) -> DetectedSystem:
-        # Clamp active cores to profile's max physical cores when running on hyperthreads
-        eff_active = min(active_cores, prof.cpu_cores) if active_cores > 0 else prof.cpu_cores
-        return DetectedSystem(
-            profile=prof,
-            detection_reason=reason,
-            active_cpu_cores=eff_active,
-            peak_cpu_bw_gbs=(
-                peak_cpu_bw_gbs_override
-                if peak_cpu_bw_gbs_override is not None
-                else prof.cpu_mem_bw_gbs
-            ),
-            peak_cpu_fp64_gflops_override=peak_cpu_fp64_gflops_override,
-            peak_gpu_bw_gbs_override=peak_gpu_bw_gbs_override,
-            peak_gpu_fp32_gflops_override=peak_gpu_fp32_gflops_override,
+    host = (hostname if hostname is not None else socket.getfqdn()).strip()
+    short_host = host.split(".")[0] if host else platform.node()
+
+    # GPU metadata inspection
+    if gpu_name is not None:
+        gpu_model = _clean_gpu_model(gpu_name)
+        eff_gpu_count = int(gpu_count) if gpu_count is not None else (1 if gpu_model else 0)
+        eff_gpu_vram_gb = float(gpu_vram_gb) if gpu_vram_gb is not None else 0.0
+        eff_gpu_sm = int(gpu_sm_count) if gpu_sm_count is not None else 0
+        eff_gpu_cc = gpu_compute_cap or ""
+    else:
+        ginfo = _probe_gpu_info()
+        gpu_model = ginfo["gpu_model"]
+        eff_gpu_count = int(gpu_count) if gpu_count is not None else int(ginfo["gpu_count"])
+        eff_gpu_vram_gb = float(gpu_vram_gb) if gpu_vram_gb is not None else float(ginfo["gpu_vram_gb"])
+        eff_gpu_sm = int(gpu_sm_count) if gpu_sm_count is not None else int(ginfo["gpu_sm_count"])
+        eff_gpu_cc = gpu_compute_cap if gpu_compute_cap is not None else str(ginfo["gpu_compute_cap"])
+
+    # Empirical Roofline microbenchmarks
+    cpu_bw_gbs = 0.0
+    cpu_active_fp64 = 0.0
+    cpu_1core_fp64 = 0.0
+    cpu_method = "not probed"
+    if run_probe and probe_cpu:
+        cpu_bw_gbs, cpu_active_fp64, cpu_1core_fp64, cpu_method = probe_cpu_roofline(
+            active_cores=active_cores,
+            total_ram_gb=ram_gb,
         )
 
-    # 1. Explicit user CLI selection
-    if override and override != "auto":
-        if override not in SYSTEM_PROFILES:
-            valid = ", ".join(SYSTEM_PROFILES.keys())
-            raise ValueError(f"Unknown system profile '{override}'. Valid choices: auto, {valid}")
-        return _wrap(SYSTEM_PROFILES[override], f"explicitly selected via --system {override}")
-
-    brand_l = brand.lower()
-    gpu_l = (gpu or "").lower()
-    partition = env.get("SLURM_JOB_PARTITION", "").strip().lower()
-    cluster = env.get("SLURM_CLUSTER_NAME", "").strip().lower()
-    is_delftblue = ("delftblue" in host) or ("delftblue" in cluster)
-
-    # 2. User laptop & workstation: AMD Ryzen 7 PRO 6850U / Intel Xeon E5-2680 v3
-    if "6850u" in brand_l:
-        return _wrap(
-            SYSTEM_PROFILES["laptop-ryzen7-pro-6850u"],
-            f"auto-detected CPU '{brand}'",
+    gpu_bw_gbs = 0.0
+    gpu_fp32 = 0.0
+    gpu_fp64 = 0.0
+    gpu_method = "not probed"
+    if run_probe and probe_gpu and gpu_model:
+        gpu_bw_gbs, gpu_fp32, gpu_fp64, gpu_method = probe_gpu_roofline(
+            gpu_vram_gb=eff_gpu_vram_gb,
+            gpu_sm_count=eff_gpu_sm,
         )
 
-    if "e5-2680 v3" in brand_l or "2680v3" in brand_l.replace(" ", ""):
-        return _wrap(
-            SYSTEM_PROFILES["workstation-xeon-e5-2680v3"],
-            f"auto-detected CPU '{brand}'",
-        )
+    system_id, display_name = _build_system_id_and_display_name(brand, gpu_model)
 
-    # 3. GPU / SLURM partition / CPU model matching for all DelftBlue node types
-    if partition == "gpu-a100-small" or ("a100" in gpu_l and ("mig" in gpu_l or "1g.10gb" in gpu_l)):
-        return _wrap(
-            SYSTEM_PROFILES["delftblue-gpu-a100-small"],
-            f"auto-detected MIG A100 slice (partition='{partition or 'n/a'}', gpu='{gpu or 'n/a'}')",
-        )
+    reason_parts = [f"auto-detected on '{short_host}'"]
+    if run_probe and probe_cpu:
+        reason_parts.append(f"CPU probed ({cpu_method})")
+    if run_probe and probe_gpu and gpu_model:
+        reason_parts.append(f"GPU probed ({gpu_method})")
 
-    if partition == "gpu-a100" or "a100" in gpu_l:
-        return _wrap(
-            SYSTEM_PROFILES["delftblue-gpu-a100"],
-            f"auto-detected A100 GPU node (partition='{partition or 'n/a'}', gpu='{gpu or 'n/a'}')",
-        )
-
-    if partition == "gpu-v100" or "v100" in gpu_l or "epyc 7402" in brand_l:
-        return _wrap(
-            SYSTEM_PROFILES["delftblue-gpu-v100"],
-            f"auto-detected V100 GPU node (cpu='{brand}', gpu='{gpu or 'n/a'}')",
-        )
-
-    if partition == "visual" or short_host.startswith("visual") or "rtx 4000" in gpu_l:
-        return _wrap(
-            SYSTEM_PROFILES["delftblue-visual"],
-            f"auto-detected visualization node (host='{short_host}', gpu='{gpu or 'n/a'}')",
-        )
-
-    if "6226r" in brand_l or (is_delftblue and short_host.startswith("login")):
-        return _wrap(
-            SYSTEM_PROFILES["delftblue-login"],
-            f"auto-detected DelftBlue login node (host='{short_host}', cpu='{brand}')",
-        )
-
-    if "6448y" in brand_l:
-        if ram_gb >= 400.0:
-            return _wrap(
-                SYSTEM_PROFILES["delftblue-gpu-a100"],
-                f"auto-detected Xeon Gold 6448Y node with {ram_gb:.0f} GB RAM (gpu-a100 host)",
-            )
-        return _wrap(
-            SYSTEM_PROFILES["delftblue-compute-p2"],
-            f"auto-detected Xeon Gold 6448Y node (compute-p2, {ram_gb:.0f} GB RAM)",
-        )
-
-    if "6248r" in brand_l:
-        if ram_gb >= 1100.0:
-            return _wrap(
-                SYSTEM_PROFILES["delftblue-memory-b"],
-                f"auto-detected Xeon Gold 6248R fat node with {ram_gb:.0f} GB RAM (Type B)",
-            )
-        if ram_gb >= 450.0:
-            return _wrap(
-                SYSTEM_PROFILES["delftblue-memory-a"],
-                f"auto-detected Xeon Gold 6248R high-memory node with {ram_gb:.0f} GB RAM (Type A)",
-            )
-        return _wrap(
-            SYSTEM_PROFILES["delftblue-compute-p1"],
-            f"auto-detected Xeon Gold 6248R node (compute-p1, {ram_gb:.0f} GB RAM)",
-        )
-
-    # 4. DelftBlue SLURM partition fallback (if CPU string was generic in container/VM)
-    if is_delftblue or partition:
-        if partition == "compute-p2":
-            return _wrap(SYSTEM_PROFILES["delftblue-compute-p2"], "SLURM partition 'compute-p2'")
-        if partition == "compute-p1":
-            return _wrap(SYSTEM_PROFILES["delftblue-compute-p1"], "SLURM partition 'compute-p1'")
-        if partition == "memory":
-            key = "delftblue-memory-b" if ram_gb >= 1100.0 else "delftblue-memory-a"
-            return _wrap(SYSTEM_PROFILES[key], f"SLURM partition 'memory' ({ram_gb:.0f} GB RAM)")
-
-    # 5. Generic fallback probed dynamically from host OS
-    has_avx512 = any(f.startswith("avx512") for f in flags)
-    has_avx2 = "avx2" in flags
-    isa = "AVX-512" if has_avx512 else ("AVX2" if has_avx2 else "Scalar/SSE")
-    fp64_fpc = 32 if has_avx512 else (16 if has_avx2 else 4)
-    fp32_fpc = fp64_fpc * 2
-
-    base_ghz = 2.5
-    boost_ghz = 3.5
-    if _HAS_PSUTIL:
-        try:
-            freq = psutil.cpu_freq()
-            if freq:
-                if freq.min and freq.min > 400:
-                    base_ghz = round(freq.min / 1000.0, 2)
-                elif freq.current and freq.current > 400:
-                    base_ghz = round(freq.current / 1000.0, 2)
-                if freq.max and freq.max > 400:
-                    boost_ghz = round(freq.max / 1000.0, 2)
-                else:
-                    boost_ghz = base_ghz
-        except Exception:
-            pass
-    m = re.search(r"@\s*([0-9]+\.[0-9]+)\s*GHz", brand, flags=re.IGNORECASE)
-    if m:
-        base_ghz = float(m.group(1))
-        boost_ghz = max(boost_ghz, base_ghz)
-
-    generic = HardwareProfile(
-        system_id="generic-host",
-        display_name=f"Auto-Probed Host ({brand})",
+    profile = HardwareProfile(
+        system_id=system_id,
+        display_name=display_name,
+        hostname=short_host,
         cpu_model=brand,
-        cpu_sockets=1,
-        cpu_cores=max(1, phys_cores),
-        base_clock_ghz=base_ghz,
-        boost_clock_ghz=boost_ghz,
+        cpu_sockets=sockets,
+        cpu_cores=phys_cores,
+        base_clock_ghz=eff_base_ghz,
+        boost_clock_ghz=eff_boost_ghz,
         isa=isa,
         fp64_flops_per_cycle=fp64_fpc,
         fp32_flops_per_cycle=fp32_fpc,
-        ram_gb=round(ram_gb, 1) if ram_gb > 0 else 16.0,
-        memory_type="Dual-channel DRAM (estimated)",
-        cpu_mem_bw_gbs=51.2,
-        gpu_model=gpu,
-        gpu_count=1 if gpu else 0,
-        notes="Dynamically probed generic host profile.",
+        ram_gb=round(ram_gb, 1) if ram_gb > 0 else 0.0,
+        memory_type="DRAM (empirically probed)" if cpu_bw_gbs > 0 else "DRAM",
+        cpu_mem_bw_gbs=cpu_bw_gbs,
+        cpu_probed_fp64_gflops=cpu_active_fp64,
+        cpu_probed_1core_fp64_gflops=cpu_1core_fp64,
+        cpu_probe_method=cpu_method,
+        gpu_model=gpu_model,
+        gpu_count=eff_gpu_count,
+        gpu_vram_gb=round(eff_gpu_vram_gb, 1) if eff_gpu_vram_gb > 0 else 0.0,
+        gpu_sm_count=eff_gpu_sm,
+        gpu_compute_cap=eff_gpu_cc,
+        gpu_fp64_gflops=gpu_fp64,
+        gpu_fp32_gflops=gpu_fp32,
+        gpu_mem_bw_gbs=gpu_bw_gbs,
+        gpu_probe_method=gpu_method,
+        notes="Dynamically auto-detected and empirically probed host hardware.",
     )
-    return _wrap(generic, f"dynamically probed generic host '{brand}'")
+
+    eff_cpu_bw = (
+        float(peak_cpu_bw_gbs_override)
+        if peak_cpu_bw_gbs_override is not None
+        else profile.cpu_mem_bw_gbs
+    )
+
+    return DetectedSystem(
+        profile=profile,
+        detection_reason="; ".join(reason_parts),
+        active_cpu_cores=active_cores,
+        peak_cpu_bw_gbs=eff_cpu_bw,
+        peak_cpu_fp64_gflops_override=peak_cpu_fp64_gflops_override,
+        peak_gpu_bw_gbs_override=peak_gpu_bw_gbs_override,
+        peak_gpu_fp32_gflops_override=peak_gpu_fp32_gflops_override,
+    )
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -694,47 +1054,24 @@ def estimate_solver_work_and_traffic(
     """
     Estimate total floating-point operations (FLOPs) and main-memory traffic (Bytes)
     for a complete ``n_timesteps`` Velocity-Verlet run of *processor*.
-
-    Models the actual data-movement characteristics of each implementation:
-      - Unfused array/tensor broadcasting solvers (``cpu-serial``, ``gpu-pytorch-*``,
-        ``cpu-numba-upper-triangle``) materialize O(N^2) intermediate matrices in
-        DRAM / GPU VRAM across kernel calls, yielding low operational intensity.
-      - Cache-tiled MPI solvers (``cpu-mpi-*``) keep 256x256 interaction tiles in
-        L2/L3 cache while streaming particle coordinate blocks from DRAM, yielding
-        higher operational intensity that grows with N.
-      - Shared-memory tiled CUDA solver (``gpu-numba``) stages source tiles in
-        on-chip shared memory and accumulates forces in registers.
-      - Hierarchical tree/multipole solvers (``cpu-serial-barnes-hutt``,
-        ``cpu-serial-fmm``) perform O(N log N) / O(N) operations with pointer/cell
-        traversal memory traffic.
     """
     N = float(max(1, n_bodies))
     T = float(max(1, n_timesteps))
-    n_force_evals = T + 1.0  # Initial t=0 force evaluation + 1 per Velocity-Verlet step
+    n_force_evals = T + 1.0
 
-    # Velocity-Verlet integration arithmetic per timestep:
-    #   pos_new = pos + vel*dt + 0.5*acc*dt^2  -> 2N * 4 = 8N FLOPs
-    #   vel_new = vel + 0.5*dt*(acc + new_acc) -> 2N * 3 = 6N FLOPs
     verlet_flops = T * 14.0 * N
 
     is_gpu = processor.startswith("gpu")
-    elem_bytes = 4.0 if is_gpu else 8.0  # GPU solvers use FP32; CPU solvers use FP64
+    elem_bytes = 4.0 if is_gpu else 8.0
     precision = "FP32" if is_gpu else "FP64"
 
-    # Verlet state read/write per step: read pos, vel, acc, new_acc + write pos, vel -> 12*N floats
     verlet_bytes = T * 12.0 * N * elem_bytes
 
-    # Pairwise 2D force FLOPs:
-    #   Full pair (I, J): dx, dy (2) + dx^2+dy^2 (3) + sqrt (1) + cmp (1)
-    #                     + r^3 & mG/r^3 (2) + fx, fy (2) + sum (2) = 13 FLOPs/ordered pair
-    #   Symmetric unordered pair {I, J}: 11 pair FLOPs + 4 accumulation FLOPs = 15 FLOPs/pair
     pairs_full = N * N
     pairs_sym = 0.5 * N * max(0.0, N - 1.0)
 
     if processor == "cpu-serial":
-        # Unfused NumPy ufuncs allocate & stream (2,N,N) dist, (N,N) r, (2,N,N) norm_dist, (2,N,N) acc
         force_flops = n_force_evals * (13.0 * pairs_full)
-        # Smooth L3 cache factor: tiny N stays partially cached; large N streams ~10*N^2 doubles
         working_set_bytes = 7.0 * pairs_full * elem_bytes
         l3_ref = 16.0 * 1024.0 * 1024.0
         spill = working_set_bytes / (working_set_bytes + 0.25 * l3_ref)
@@ -742,35 +1079,27 @@ def estimate_solver_work_and_traffic(
         force_bytes = n_force_evals * stream_doubles * elem_bytes
 
     elif processor == "cpu-numba-upper-triangle":
-        # Upper-triangle @njit loop (N*(N-1)/2 pairs) + Reconstruct((2, N, N)) + np.sum
         force_flops = n_force_evals * (15.0 * pairs_sym)
-        # Writes upper-triangle arrays (2.5*N^2) + reads/writes (2, N, N) Reconstruct matrix (4*N^2)
         force_bytes = n_force_evals * (6.5 * pairs_sym + 4.0 * pairs_full + 4.0 * N) * elem_bytes
 
     elif processor in ("cpu-mpi-even-full", "cpu-mpi-hilbert-full"):
-        # 2D cache-tiled (tile_size x tile_size) evaluation across P ranks + Allgatherv(2*N)
         P = float(max(1, mpi_ranks))
         n_local = N / P
         n_row_tiles = math.ceil(n_local / max(1, tile_size))
         force_flops = n_force_evals * (13.0 * pairs_full)
-        # Hilbert spatial ordering improves cache-line reuse across tiles (~15% less DRAM miss traffic)
         locality_factor = 0.85 if "hilbert" in processor else 1.0
-        # Each rank streams pos_all (2*N) once per local row-tile + reads/writes local_pos & local_acc
-        # + MPI Allgatherv reads/writes 2*N per rank
         bytes_per_eval = (
             P * (n_row_tiles * 2.0 * N + 4.0 * n_local + 2.0 * N) * elem_bytes * locality_factor
         )
         force_bytes = n_force_evals * bytes_per_eval
 
     elif processor in ("cpu-mpi-even-symmetric", "cpu-mpi-hilbert-symmetric"):
-        # Newton's 3rd law half-ring + block upper-triangle 2D cache tiling (half the FLOPs!)
         P = float(max(1, mpi_ranks))
         n_local = N / P
         n_row_tiles = math.ceil(n_local / max(1, tile_size))
         n_ring_steps = max(1.0, math.floor(P / 2.0))
         force_flops = n_force_evals * (15.0 * pairs_sym)
         locality_factor = 0.85 if "hilbert" in processor else 1.0
-        # Intra-rank upper-tri + S half-ring cross blocks + ring Sendrecv packet transfers
         bytes_per_eval = (
             P
             * (
@@ -784,43 +1113,35 @@ def estimate_solver_work_and_traffic(
         force_bytes = n_force_evals * bytes_per_eval
 
     elif processor == "cpu-serial-barnes-hutt":
-        # Quadtree build + O(N log N) tree walks (~4 / max(theta, 0.25)^2 nodes visited per log2 level)
         eff_theta = max(theta, 0.25)
         interactions_per_body = min(
             max(1.0, N - 1.0),
             max(4.0, (2.5 / (eff_theta * eff_theta)) * math.log2(max(2.0, N))),
         )
         force_flops = n_force_evals * (N * interactions_per_body * 16.0 + 12.0 * N * math.log2(max(2.0, N)))
-        # Pointer-chasing quadtree nodes (~6 floats/node = 48 B per visited node)
         force_bytes = n_force_evals * (N * interactions_per_body * 48.0 + 32.0 * N)
 
     elif processor == "cpu-serial-fmm":
-        # 2D Fast Multipole Method of expansion order p: O(p^2 * N) + near-field direct interactions
         p = float(max(1, fmm_order))
         near_per_body = min(max(1.0, N - 1.0), 24.0)
         force_flops = n_force_evals * N * (36.0 * p * p + 15.0 * near_per_body)
         force_bytes = n_force_evals * N * ((12.0 * p + 4.0 * near_per_body) * elem_bytes)
 
     elif processor == "gpu-pytorch-naive":
-        # Unfused PyTorch CUDA kernels materializing (2, N, N) FP32 tensors in HBM/VRAM
         force_flops = n_force_evals * (13.0 * pairs_full)
         force_bytes = n_force_evals * (10.0 * pairs_full + 4.0 * N) * elem_bytes
 
     elif processor == "gpu-pytorch-upper-triangle":
-        # PyTorch upper-triangle index gather + (2, N, N) acc_tot reconstruction in VRAM
         force_flops = n_force_evals * (15.0 * pairs_sym)
         force_bytes = n_force_evals * (7.0 * pairs_sym + 4.0 * pairs_full + 4.0 * N) * elem_bytes
 
     elif processor == "gpu-numba":
-        # Fused shared-memory tiled CUDA kernel: stages tiles of width W in shared memory
         W = float(max(1, gpu_tile_width))
         n_thread_groups = math.ceil(N / W)
         force_flops = n_force_evals * (14.0 * pairs_full)
-        # Global VRAM reads: each thread block streams 2*N FP32 source coords into shared memory
         force_bytes = n_force_evals * (n_thread_groups * 2.0 * N + 4.0 * N) * elem_bytes
 
     else:
-        # Generic O(N^2) fallback
         force_flops = n_force_evals * (13.0 * pairs_full)
         force_bytes = n_force_evals * (4.0 * pairs_full + 4.0 * N) * elem_bytes
 
@@ -857,8 +1178,8 @@ def enrich_entry_with_roofline(
 ) -> dict[str, Any]:
     """
     Compute and attach Roofline model metrics (Operational Intensity, Attained GFLOP/s,
-    hardware ceiling, % of Roofline ceiling, and Memory- vs Compute-Bound regime)
-    to a benchmark result dictionary in-place.
+    hardware ceiling, % of Roofline ceiling, Memory- vs Compute-Bound regime, and
+    detected CPU/GPU names) to a benchmark result dictionary in-place.
     """
     proc = str(entry["processor"])
     N = int(entry["n_bodies"])
@@ -886,7 +1207,11 @@ def enrich_entry_with_roofline(
         peak_compute = detected.effective_gpu_fp32_gflops
         peak_bw = detected.effective_gpu_bw_gbs
     else:
-        used_cores = solver_used_cores(proc, ranks if proc.startswith("cpu-mpi-") else n_cores, detected.active_cpu_cores)
+        used_cores = solver_used_cores(
+            proc,
+            ranks if proc.startswith("cpu-mpi-") else n_cores,
+            detected.active_cpu_cores,
+        )
         peak_compute = detected.effective_cpu_peak_fp64_gflops(solver_cores=used_cores)
         peak_bw = detected.peak_cpu_bw_gbs
 
@@ -902,6 +1227,8 @@ def enrich_entry_with_roofline(
         regime = "unknown"
 
     entry["system_id"] = detected.profile.system_id
+    entry["cpu_model"] = detected.profile.cpu_model
+    entry["gpu_model"] = detected.profile.gpu_model or ""
     entry["precision"] = est["precision"]
     entry["operational_intensity"] = oi
     entry["attained_gflops"] = attained_gflops
@@ -918,77 +1245,65 @@ def enrich_entry_with_roofline(
 # ═════════════════════════════════════════════════════════════════════════════
 
 def print_detected_system_banner(detected: DetectedSystem, n_cores: int | None = None) -> None:
-    """Print detected hardware architecture and Roofline ceilings."""
+    """Print auto-detected hardware specs and empirically probed Roofline ceilings."""
     p = detected.profile
     print("\n" + "=" * 96)
-    print(f" Roofline Hardware Profile : {p.display_name}  [{p.system_id}]")
-    print(f" Detection                 : {detected.detection_reason}")
+    print(f" Auto-Detected Hardware    : {p.display_name}  [{p.system_id}]")
+    print(f" Detection & Probing       : {detected.detection_reason}")
+    ram_str = f", {p.ram_gb:.1f} GB RAM" if p.ram_gb > 0 else ""
     print(
         f" CPU Architecture          : {p.cpu_model} ({p.isa}, "
-        f"{p.base_clock_ghz:.2f} GHz base / {p.boost_clock_ghz:.2f} GHz boost)"
+        f"{p.base_clock_ghz:.2f} GHz base / {p.boost_clock_ghz:.2f} GHz boost{ram_str})"
     )
     print(
-        f" CPU Cores (Active / Full) : {detected.active_cpu_cores} allocated / {p.cpu_cores} physical node cores"
+        f" CPU Cores (Active / Host) : {detected.active_cpu_cores} allocated / "
+        f"{p.cpu_cores} physical cores ({p.cpu_sockets} socket{'s' if p.cpu_sockets != 1 else ''})"
     )
+    one_core_gf = detected.effective_cpu_1core_fp64_gflops
+    active_gf = detected.active_allocation_fp64_gflops
+    cpu_src = "probed" if p.cpu_probed_fp64_gflops > 0 else "estimated"
     print(
-        f" CPU Peak FP64 Compute     : {p.cpu_per_core_fp64_gflops:.1f} GFLOP/s (1-core) | "
-        f"{detected.active_allocation_fp64_gflops:.1f} GFLOP/s ({detected.active_cpu_cores}C active) | "
-        f"{p.cpu_peak_fp64_gflops:.1f} GFLOP/s ({p.cpu_cores}C full base)"
+        f" CPU FP64 Peak ({cpu_src:<9}) : {one_core_gf:.1f} GFLOP/s (1-core) | "
+        f"{active_gf:.1f} GFLOP/s ({detected.active_cpu_cores}C active)"
     )
-    print(
-        f" CPU DRAM Bandwidth        : {detected.peak_cpu_bw_gbs:.1f} GB/s ({p.memory_type})  "
-        f"→ Full-Node Ridge = {p.cpu_peak_fp64_gflops / detected.peak_cpu_bw_gbs:.2f} FLOP/B"
-    )
-    if p.gpu_model and detected.effective_gpu_fp32_gflops > 0:
-        gpu_ridge = detected.effective_gpu_fp32_gflops / max(detected.effective_gpu_bw_gbs, 1e-9)
+    if detected.peak_cpu_bw_gbs > 0:
+        ridge = active_gf / detected.peak_cpu_bw_gbs
         print(
-            f" GPU Accelerator (1x)      : {p.gpu_model} ({p.gpu_count}x on node) — "
-            f"FP32 Peak = {detected.effective_gpu_fp32_gflops:.1f} GFLOP/s, "
-            f"FP64 Peak = {p.gpu_fp64_gflops:.1f} GFLOP/s"
+            f" CPU DRAM Bandwidth        : {detected.peak_cpu_bw_gbs:.1f} GB/s ({p.memory_type})  "
+            f"→ Ridge = {ridge:.2f} FLOP/B"
         )
-        print(
-            f" GPU Memory Bandwidth      : {detected.effective_gpu_bw_gbs:.1f} GB/s  "
-            f"→ FP32 Ridge = {gpu_ridge:.2f} FLOP/B"
-        )
+    else:
+        print(f" CPU DRAM Bandwidth        : not probed ({p.memory_type})")
+
+    if p.gpu_model:
+        gpu_details = []
+        if p.gpu_count > 1:
+            gpu_details.append(f"{p.gpu_count}x GPUs")
+        if p.gpu_vram_gb > 0:
+            gpu_details.append(f"{p.gpu_vram_gb:.1f} GB VRAM")
+        if p.gpu_sm_count > 0:
+            gpu_details.append(f"{p.gpu_sm_count} SMs")
+        if p.gpu_compute_cap:
+            gpu_details.append(f"CC {p.gpu_compute_cap}")
+        detail_str = f" ({', '.join(gpu_details)})" if gpu_details else ""
+        print(f" GPU Accelerator (1x)      : {p.gpu_model}{detail_str}")
+        if detected.effective_gpu_fp32_gflops > 0 or detected.effective_gpu_bw_gbs > 0:
+            fp64_str = (
+                f", FP64 Peak = {detected.effective_gpu_fp64_gflops:.1f} GFLOP/s"
+                if detected.effective_gpu_fp64_gflops > 0
+                else ""
+            )
+            print(
+                f" GPU Compute Peak (probed) : FP32 Peak = {detected.effective_gpu_fp32_gflops:.1f} GFLOP/s"
+                f"{fp64_str}"
+            )
+            if detected.effective_gpu_bw_gbs > 0:
+                gpu_ridge = detected.effective_gpu_fp32_gflops / detected.effective_gpu_bw_gbs
+                print(
+                    f" GPU VRAM Bandwidth        : {detected.effective_gpu_bw_gbs:.1f} GB/s (probed)  "
+                    f"→ FP32 Ridge = {gpu_ridge:.2f} FLOP/B"
+                )
     print("=" * 96)
-
-
-def print_system_catalog() -> None:
-    """Print a reference table of all built-in DelftBlue and laptop hardware profiles."""
-    print("\n" + "=" * 124)
-    print(" Built-in Roofline Hardware Profiles (DelftBlue Supercomputer & Local Systems)")
-    print("=" * 124)
-    header = (
-        f"{'System ID':<26} | {'CPU (Cores @ Base)':<34} | {'ISA':<7} | "
-        f"{'CPU FP64 (GF/s)':>15} | {'DRAM (GB/s)':>11} | {'GPU (1x FP32 GF/s / BW)'}"
-    )
-    print(header)
-    print("─" * len(header))
-    for sid, p in SYSTEM_PROFILES.items():
-        cpu_short = f"{p.cpu_cores}C @ {p.base_clock_ghz:.2f}GHz"
-        if "6248R" in p.cpu_model:
-            cpu_short = f"2x Xeon 6248R ({cpu_short})"
-        elif "6448Y" in p.cpu_model:
-            cpu_short = f"2x Xeon 6448Y ({cpu_short})"
-        elif "6226R" in p.cpu_model:
-            cpu_short = f"2x Xeon 6226R ({cpu_short})"
-        elif "7402" in p.cpu_model:
-            cpu_short = f"2x EPYC 7402 ({cpu_short})"
-        elif "6850U" in p.cpu_model:
-            cpu_short = f"Ryzen 7 PRO 6850U ({cpu_short})"
-        elif "2680" in p.cpu_model:
-            cpu_short = f"Xeon E5-2680 v3 ({cpu_short})"
-
-        gpu_col = (
-            f"{p.gpu_model}: {p.gpu_fp32_gflops:.0f} GF/s, {p.gpu_mem_bw_gbs:.0f} GB/s"
-            if p.gpu_model
-            else "—"
-        )
-        print(
-            f"{sid:<26} | {cpu_short:<34} | {p.isa:<7} | "
-            f"{p.cpu_peak_fp64_gflops:>15.1f} | {p.cpu_mem_bw_gbs:>11.1f} | {gpu_col}"
-        )
-    print("=" * 124 + "\n")
 
 
 def print_roofline_summary(
@@ -998,11 +1313,16 @@ def print_roofline_summary(
     """Print a Roofline operational intensity & bottleneck summary table (at largest tested N)."""
     if not results_by_proc:
         return
+    gpu_only = all(k.startswith("gpu") for k in results_by_proc)
+    cpu_only = all(not k.startswith("gpu") for k in results_by_proc)
+    scope = "gpu" if gpu_only else ("cpu" if cpu_only else "all")
+    hw_title = detected.hardware_label(scope=scope)
+
     print("=" * 116)
-    print(f" Roofline Model Bottleneck & Efficiency Summary  [{detected.profile.display_name}]")
+    print(f" Roofline Model Bottleneck & Efficiency Summary  [{hw_title}]")
     print("=" * 116)
     header = (
-        f"{'Processor':<27} | {'Prec':<4} | {'Max N':>6} | {'Op. Int. (FLOP/B)':>17} | "
+        f"{'Processor':<27} | {'Prec':<4} | {'Max N':>7} | {'Op. Int. (FLOP/B)':>17} | "
         f"{'Attained (GF/s)':>15} | {'Ceiling (GF/s)':>14} | {'% Roof':>7} | {'Regime'}"
     )
     print(header)
@@ -1010,7 +1330,7 @@ def print_roofline_summary(
     for proc, entries in results_by_proc.items():
         last = entries[-1]
         print(
-            f"{proc:<27} | {last.get('precision', 'FP64'):<4} | {last['n_bodies']:>6d} | "
+            f"{proc:<27} | {last.get('precision', 'FP64'):<4} | {last['n_bodies']:>7d} | "
             f"{last.get('operational_intensity', 0.0):>17.3f} | "
             f"{last.get('attained_gflops', 0.0):>15.3f} | "
             f"{last.get('roofline_ceiling_gflops', 0.0):>14.2f} | "
@@ -1045,44 +1365,41 @@ def _draw_single_roofline_panel(
 
     if gpu_panel:
         bw = detected.effective_gpu_bw_gbs
+        gpu_name = p.gpu_model or "CUDA GPU"
         ceilings: list[tuple[str, float, str, float]] = []
         if detected.effective_gpu_fp32_gflops > 0:
             ceilings.append(
-                (f"1x GPU FP32 Peak ({detected.effective_gpu_fp32_gflops:.0f} GFLOP/s)",
+                (f"{gpu_name} FP32 Probed Peak ({detected.effective_gpu_fp32_gflops:.0f} GFLOP/s)",
                  detected.effective_gpu_fp32_gflops, "-", 2.3)
             )
-        if p.gpu_fp64_gflops > 0:
+        if detected.effective_gpu_fp64_gflops > 0:
             ceilings.append(
-                (f"1x GPU FP64 Peak ({p.gpu_fp64_gflops:.0f} GFLOP/s)",
-                 p.gpu_fp64_gflops, "--", 1.5)
+                (f"{gpu_name} FP64 Probed Peak ({detected.effective_gpu_fp64_gflops:.0f} GFLOP/s)",
+                 detected.effective_gpu_fp64_gflops, "--", 1.5)
             )
-        bw_label = f"GPU VRAM Bandwidth ({bw:.0f} GB/s)"
-        panel_tag = f"GPU ({p.gpu_model or 'CUDA'})"
+        bw_label = f"GPU VRAM Bandwidth ({bw:.0f} GB/s, probed)"
+        panel_tag = gpu_name
     else:
         bw = detected.peak_cpu_bw_gbs
-        one_core = p.cpu_per_core_fp64_gflops
+        one_core = detected.effective_cpu_1core_fp64_gflops
         active_c = detected.active_cpu_cores
         active_peak = detected.active_allocation_fp64_gflops
-        full_peak = p.cpu_peak_fp64_gflops
-        boost_peak = active_c * p.cpu_per_core_boost_fp64_gflops
+        tag_kind = "Probed" if p.cpu_probed_fp64_gflops > 0 else "Est."
 
         ceilings = [
-            (f"1-Core FP64 Base ({one_core:.1f} GFLOP/s)", one_core, "-.", 1.6),
+            (f"1-Core FP64 {tag_kind} ({one_core:.1f} GFLOP/s)", one_core, "-.", 1.6),
         ]
-        if active_c > 1:
+        if active_c > 1 and active_peak > one_core * 1.02:
             ceilings.append(
-                (f"Active {active_c}C FP64 Base ({active_peak:.1f} GFLOP/s)", active_peak, "-", 2.3)
+                (f"Active {active_c}C FP64 {tag_kind} ({active_peak:.1f} GFLOP/s)", active_peak, "-", 2.3)
             )
-        if p.cpu_cores > active_c:
+        arch_peak = active_c * p.cpu_arch_per_core_fp64_gflops
+        if p.cpu_probed_fp64_gflops > 0 and arch_peak > active_peak * 1.15:
             ceilings.append(
-                (f"Full Node {p.cpu_cores}C FP64 Base ({full_peak:.1f} GFLOP/s)", full_peak, "--", 1.9)
+                (f"Active {active_c}C Arch. Theoretical ({arch_peak:.1f} GFLOP/s)", arch_peak, ":", 1.3)
             )
-        if boost_peak > active_peak * 1.05:
-            ceilings.append(
-                (f"Active {active_c}C Max Boost ({boost_peak:.1f} GFLOP/s)", boost_peak, ":", 1.4)
-            )
-        bw_label = f"DRAM Bandwidth ({bw:.1f} GB/s)"
-        panel_tag = f"CPU FP64 ({p.isa})"
+        bw_label = f"DRAM Bandwidth ({bw:.1f} GB/s, probed)" if p.cpu_mem_bw_gbs > 0 else f"DRAM Bandwidth ({bw:.1f} GB/s)"
+        panel_tag = f"{p.cpu_model} ({p.isa})"
 
     max_peak = max([c[1] for c in ceilings] or [100.0])
     primary_peak = ceilings[1][1] if (not gpu_panel and len(ceilings) > 1) else (ceilings[0][1] if ceilings else 100.0)
@@ -1092,7 +1409,6 @@ def _draw_single_roofline_panel(
     oi_max = max(max(all_oi) * 2.5, primary_ridge * 4.0, 64.0)
     x_grid = np.logspace(np.log10(oi_min), np.log10(oi_max), 400)
 
-    # Plot bandwidth ramp & horizontal compute roofs (clipped at each ceiling's ridge point)
     if bw > 0:
         max_ridge = max_peak / bw
         x_ramp = x_grid[x_grid <= max_ridge * 1.15]
@@ -1117,13 +1433,11 @@ def _draw_single_roofline_panel(
         else:
             ax_roof.axhline(peak_val, linestyle=ls, color=rc, lw=lw, label=label, zorder=3)
 
-    # Vertical ridge divider for primary ceiling
     if bw > 0 and oi_min < primary_ridge < oi_max:
         ax_roof.axvline(primary_ridge, color="#c0392b", linestyle=":", lw=1.2, alpha=0.6)
         ax_roof.axvspan(oi_min, primary_ridge, color="#3498db", alpha=0.05)
         ax_roof.axvspan(primary_ridge, oi_max, color="#e67e22", alpha=0.05)
 
-    # Plot solver points (trajectory across N)
     for proc, rows in subset_results.items():
         color, marker = palette.get(proc, ("#34495e", "o"))
         ois = np.array([float(r["operational_intensity"]) for r in rows])
@@ -1143,7 +1457,6 @@ def _draw_single_roofline_panel(
             zorder=5,
             label=f"{proc} (max {gfs.max():.2f} GF/s @ I={ois[-1]:.2f})",
         )
-        # Annotate largest N point cleanly
         ax_roof.annotate(
             f"N={ns[-1]}",
             (ois[-1], gfs[-1]),
@@ -1222,8 +1535,8 @@ def plot_roofline_results(
     n_cores: int | None = None,
 ) -> None:
     """
-    Generate a publication-quality Roofline Model plot tailored to the detected
-    hardware profile (DelftBlue node type or local Ryzen 7 PRO 6850U laptop).
+    Generate a Roofline Model plot labeled with the auto-detected host hardware
+    and empirically probed compute & bandwidth ceilings.
     """
     if not results_by_proc:
         return
@@ -1240,21 +1553,39 @@ def plot_roofline_results(
 
     p = detected.profile
     fig, axes = plt.subplots(1, 2, figsize=(16, 7.2))
+
+    if gpu_subset and not cpu_subset:
+        gpu_label = detected.hardware_label("gpu")
+        spec_line = (
+            f"GPU: {gpu_label} — Probed FP32 {detected.effective_gpu_fp32_gflops:.0f} GFLOP/s, "
+            f"VRAM BW {detected.effective_gpu_bw_gbs:.0f} GB/s  |  Host CPU: {p.cpu_model}  |  "
+            f"T = {n_timesteps}, dt = {dt}"
+        )
+        headline = f"Roofline Performance Analysis — {p.gpu_model or p.display_name}"
+    elif cpu_subset and not gpu_subset:
+        spec_line = (
+            f"CPU: {p.cpu_model} ({detected.active_cpu_cores}/{p.cpu_cores}C, {p.isa}) — "
+            f"Probed FP64 {detected.active_allocation_fp64_gflops:.1f} GFLOP/s, "
+            f"DRAM BW {detected.peak_cpu_bw_gbs:.1f} GB/s  |  T = {n_timesteps}, dt = {dt}"
+        )
+        headline = f"Roofline Performance Analysis — {p.cpu_model}"
+    else:
+        spec_line = (
+            f"CPU: {p.cpu_model} ({detected.active_cpu_cores}/{p.cpu_cores}C, "
+            f"DRAM {detected.peak_cpu_bw_gbs:.1f} GB/s)  |  "
+            f"GPU: {p.gpu_model or 'CUDA'} ({detected.effective_gpu_fp32_gflops:.0f} GF/s, "
+            f"VRAM {detected.effective_gpu_bw_gbs:.0f} GB/s)  |  T = {n_timesteps}, dt = {dt}"
+        )
+        headline = f"Roofline Performance Analysis — {p.display_name}"
+
     fig.suptitle(
-        f"Roofline Performance Analysis — {p.display_name} [{p.system_id}]\n"
-        f"CPU: {p.cpu_model} ({detected.active_cpu_cores}/{p.cpu_cores}C, DRAM {detected.peak_cpu_bw_gbs:.1f} GB/s)"
-        + (
-            f"  |  GPU: {p.gpu_model} ({detected.effective_gpu_bw_gbs:.0f} GB/s)"
-            if (p.gpu_model and gpu_subset)
-            else f"  |  T = {n_timesteps} steps, dt = {dt}"
-        ),
-        fontsize=12.5,
+        f"{headline}\n{spec_line}",
+        fontsize=12.0,
         fontweight="bold",
         y=0.98,
     )
 
     if cpu_subset and gpu_subset:
-        # Side-by-side CPU FP64 Roofline and GPU FP32 Roofline
         _draw_single_roofline_panel(
             axes[0], None, cpu_subset, detected, palette, gpu_panel=False, n_cores=n_cores
         )
@@ -1270,7 +1601,7 @@ def plot_roofline_results(
             axes[0], axes[1], cpu_subset, detected, palette, gpu_panel=False, n_cores=n_cores
         )
 
-    plt.tight_layout(rect=[0, 0, 1, 0.91])
+    plt.tight_layout(rect=[0, 0, 1, 0.90])
     plt.savefig(output_path, dpi=200)
     plt.close(fig)
     print(f"Roofline model plot successfully saved → {output_path}")

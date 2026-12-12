@@ -45,13 +45,11 @@ from models.generic_model import DEFAULT_MG, DEFAULT_R0, DEFAULT_SIDE_LEN
 from models.cpu_mpi_base import DEFAULT_HILBERT_ORDER, DEFAULT_HILBERT_REBALANCE_EVERY
 from roofline import (
     DetectedSystem,
-    SYSTEM_PROFILES,
     detect_system_profile,
     enrich_entry_with_roofline,
     plot_roofline_results,
     print_detected_system_banner,
     print_roofline_summary,
-    print_system_catalog,
 )
 
 
@@ -340,31 +338,28 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--system",
-        type=str,
-        choices=["auto", *SYSTEM_PROFILES.keys()],
-        default="auto",
-        help=(
-            "Hardware profile for the Roofline model (default: 'auto' — automatically recognizes "
-            "all DelftBlue supercomputer node types, AMD Ryzen 7 PRO 6850U laptop, and Intel Xeon E5-2680 v3 workstation)."
-        ),
-    )
-    parser.add_argument(
-        "--list-systems",
-        action="store_true",
-        help="Print all built-in Roofline hardware profiles (DelftBlue nodes, laptop & workstation) and exit.",
-    )
-    parser.add_argument(
         "--roofline-peak-gflops",
         type=float,
         default=None,
-        help="Optional override for CPU FP64 peak compute ceiling (GFLOP/s).",
+        help="Optional override for probed CPU FP64 peak compute ceiling (GFLOP/s).",
     )
     parser.add_argument(
         "--roofline-bw-gbs",
         type=float,
         default=None,
-        help="Optional override for CPU DRAM memory bandwidth ceiling (GB/s).",
+        help="Optional override for probed CPU DRAM memory bandwidth ceiling (GB/s).",
+    )
+    parser.add_argument(
+        "--roofline-gpu-peak-gflops",
+        type=float,
+        default=None,
+        help="Optional override for probed GPU FP32 peak compute ceiling (GFLOP/s).",
+    )
+    parser.add_argument(
+        "--roofline-gpu-bw-gbs",
+        type=float,
+        default=None,
+        help="Optional override for probed GPU VRAM memory bandwidth ceiling (GB/s).",
     )
     parser.add_argument(
         "--output-data",
@@ -749,8 +744,9 @@ def _run_benchmark_in_process(
 
 def _run_mpi_worker(processor: str, args: argparse.Namespace) -> None:
     """Internal MPI worker entry point launched via mpiexec/mpirun by bench.py."""
+    worker_sys = _resolve_detected_system(args, processors=[processor], run_probe=False)
     results, skip_reason, mpi_ranks, saved_files = _run_benchmark_in_process(
-        processor, args, quiet=True
+        processor, args, quiet=True, detected=worker_sys
     )
     is_root = True
     try:
@@ -773,11 +769,27 @@ def _run_mpi_worker(processor: str, args: argparse.Namespace) -> None:
             json.dump(payload, f)
 
 
-def _resolve_detected_system(args: argparse.Namespace) -> DetectedSystem:
+def _resolve_detected_system(
+    args: argparse.Namespace,
+    *,
+    processors: list[str] | None = None,
+    run_probe: bool = True,
+) -> DetectedSystem:
+    if processors is not None:
+        probe_cpu = any(not is_gpu_processor(p) for p in processors)
+        probe_gpu = any(is_gpu_processor(p) for p in processors)
+    else:
+        probe_cpu = True
+        probe_gpu = True
+
     return detect_system_profile(
-        override=getattr(args, "system", "auto"),
+        probe_cpu=probe_cpu,
+        probe_gpu=probe_gpu,
+        run_probe=run_probe,
         peak_cpu_fp64_gflops_override=getattr(args, "roofline_peak_gflops", None),
         peak_cpu_bw_gbs_override=getattr(args, "roofline_bw_gbs", None),
+        peak_gpu_fp32_gflops_override=getattr(args, "roofline_gpu_peak_gflops", None),
+        peak_gpu_bw_gbs_override=getattr(args, "roofline_gpu_bw_gbs", None),
     )
 
 
@@ -1054,6 +1066,8 @@ def save_csv_data(all_results: list[dict], filepath: str) -> None:
         "body_steps_per_s_mean",
         "body_steps_per_s_std",
         "system_id",
+        "cpu_model",
+        "gpu_model",
         "precision",
         "operational_intensity",
         "attained_gflops",
@@ -1078,6 +1092,8 @@ def plot_benchmark_results(
     *,
     title_prefix: str = "N-Body Simulation Complexity & Big-O Verification",
     gpu_mode: bool = False,
+    detected: DetectedSystem | None = None,
+    plot_scope: str = "all",
 ) -> None:
     """
     Generate a 4-panel visualization comparing time complexity and performance.
@@ -1098,9 +1114,10 @@ def plot_benchmark_results(
     )
     fig, axes = plt.subplots(2, 2, figsize=(16, 10.5))
     proc_title = " vs. ".join(results_by_proc.keys())
+    hw_suffix = f"  |  {detected.hardware_label(scope=plot_scope)}" if detected is not None else ""
     fig.suptitle(
-        f"{title_prefix}\n[{proc_title}] — T = {n_timesteps} steps, dt = {dt}",
-        fontsize=13,
+        f"{title_prefix}\n[{proc_title}] — T = {n_timesteps} steps, dt = {dt}{hw_suffix}",
+        fontsize=12.5,
         fontweight="bold",
         y=0.98,
     )
@@ -1227,10 +1244,6 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.list_systems:
-        print_system_catalog()
-        return
-
     processors = resolve_processors(args.processor)
 
     if args._mpi_worker:
@@ -1243,7 +1256,11 @@ def main(argv: list[str] | None = None) -> None:
     mpi_info = _mpi_env_rank_size()
     is_root = (mpi_info is None) or (mpi_info[0] == 0)
 
-    detected_system = _resolve_detected_system(args)
+    if is_root:
+        print("Probing host hardware & Roofline parameters...")
+    detected_system = _resolve_detected_system(
+        args, processors=processors, run_probe=is_root
+    )
     if is_root:
         print_detected_system_banner(detected_system, n_cores=args.n_cores)
 
@@ -1274,6 +1291,10 @@ def main(argv: list[str] | None = None) -> None:
     if args.output_data:
         save_csv_data(all_results, args.output_data)
 
+    all_gpu = all(is_gpu_processor(p) for p in results_by_proc)
+    all_cpu = all(not is_gpu_processor(p) for p in results_by_proc)
+    combined_scope = "gpu" if all_gpu else ("cpu" if all_cpu else "all")
+
     # 1. Combined plot (all benchmarked solvers)
     plot_benchmark_results(
         results_by_proc=results_by_proc,
@@ -1282,7 +1303,9 @@ def main(argv: list[str] | None = None) -> None:
         dt=args.dt,
         output_path=args.output_plot,
         title_prefix="N-Body Simulation Complexity & Big-O Verification (All Solvers)",
-        gpu_mode=all(is_gpu_processor(p) for p in results_by_proc),
+        gpu_mode=all_gpu,
+        detected=detected_system,
+        plot_scope=combined_scope,
     )
 
     # 2. Separate GPU-only plot (always generated when any GPU solver was benchmarked)
@@ -1298,6 +1321,8 @@ def main(argv: list[str] | None = None) -> None:
             output_path=gpu_plot_path,
             title_prefix="N-Body GPU Solver Scaling & Throughput Comparison",
             gpu_mode=True,
+            detected=detected_system,
+            plot_scope="gpu",
         )
 
     # 3. Separate CPU-only plot (generated when both CPU and GPU solvers ran, or if explicitly requested)
@@ -1313,6 +1338,8 @@ def main(argv: list[str] | None = None) -> None:
             output_path=cpu_plot_path,
             title_prefix="N-Body CPU Solver Complexity & Big-O Verification",
             gpu_mode=False,
+            detected=detected_system,
+            plot_scope="cpu",
         )
 
     # 4. Separate MPI-only plot (generated when MPI & non-MPI solvers both ran, or if explicitly requested)
@@ -1329,9 +1356,11 @@ def main(argv: list[str] | None = None) -> None:
             output_path=mpi_plot_path,
             title_prefix="N-Body MPI Solver Scaling & Domain Decomposition Comparison",
             gpu_mode=False,
+            detected=detected_system,
+            plot_scope="mpi",
         )
 
-    # 5. Roofline Model plot (always generated using auto-detected or selected hardware profile)
+    # 5. Roofline Model plot (always generated using auto-detected & probed hardware parameters)
     roofline_plot_path = args.output_roofline_plot or derive_suffixed_plot_path(
         args.output_plot, "roofline"
     )
