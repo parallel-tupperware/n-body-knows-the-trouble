@@ -346,13 +346,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help=(
             "Hardware profile for the Roofline model (default: 'auto' — automatically recognizes "
-            "all DelftBlue supercomputer node types and AMD Ryzen 7 PRO 6850U laptop)."
+            "all DelftBlue supercomputer node types, AMD Ryzen 7 PRO 6850U laptop, and Intel Xeon E5-2680 v3 workstation)."
         ),
     )
     parser.add_argument(
         "--list-systems",
         action="store_true",
-        help="Print all built-in Roofline hardware profiles (DelftBlue nodes & laptop) and exit.",
+        help="Print all built-in Roofline hardware profiles (DelftBlue nodes, laptop & workstation) and exit.",
     )
     parser.add_argument(
         "--roofline-peak-gflops",

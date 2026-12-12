@@ -255,22 +255,131 @@ def select_cuda_tags(
     return "cu118", "cu11"
 
 
-def find_conda(*, try_module_load: bool = True) -> tuple[str | None, bool]:
+def _conda_prefix_for_python(target_python: Path) -> Path | None:
+    """
+    If *target_python* resides inside a Conda environment (e.g. ``~/conda_envs/nbody/bin/python``),
+    return that environment's root prefix ``Path``; otherwise ``None``.
+    """
+    for candidate in (target_python.parent, target_python.parent.parent):
+        if (candidate / "conda-meta").is_dir():
+            return candidate
+    return None
+
+
+def detect_active_conda_prefix(
+    env_name: str = DEFAULT_ENV_NAME,
+    *,
+    environ: dict[str, str] | None = None,
+    sys_prefix: Path | None = None,
+) -> Path | None:
+    """
+    Return the currently active Conda environment prefix if its directory name
+    matches *env_name* (e.g. ``~/conda_envs/nbody``) and it is not a base Conda
+    installation root.
+    """
+    env = environ if environ is not None else os.environ
+    cur_sys_prefix = sys_prefix if sys_prefix is not None else Path(sys.prefix)
+
+    candidates: list[Path] = []
+    conda_prefix_var = env.get("CONDA_PREFIX")
+    if conda_prefix_var:
+        candidates.append(Path(conda_prefix_var))
+    candidates.append(cur_sys_prefix)
+
+    for raw in candidates:
+        try:
+            resolved = raw.expanduser().resolve()
+        except OSError:
+            continue
+        if (
+            resolved.name == env_name
+            and (resolved / "conda-meta").is_dir()
+            and not (resolved / "condabin").is_dir()
+        ):
+            return resolved
+    return None
+
+
+def _conda_exe_from_history(prefix: Path) -> str | None:
+    """
+    Parse ``<prefix>/conda-meta/history`` for ``# cmd: <path_to_conda> ...`` to
+    recover the base ``conda``/``mamba`` executable even when ``module load miniconda3``
+    has not been run in the current shell.
+    """
+    history_file = prefix / "conda-meta" / "history"
+    if not history_file.is_file():
+        return None
+    try:
+        with open(history_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("# cmd:"):
+                    parts = line[len("# cmd:"):].strip().split()
+                    if not parts:
+                        continue
+                    cmd_path = Path(parts[0])
+                    # Check sibling mamba/conda in the same Conda base installation
+                    roots = [cmd_path.parent.parent] if cmd_path.parent.name in ("bin", "condabin") else []
+                    for root in roots:
+                        for exe_rel in ("bin/mamba", "bin/conda", "condabin/conda"):
+                            cand = root / exe_rel
+                            if cand.is_file() and os.access(cand, os.X_OK):
+                                return str(cand)
+                    if cmd_path.is_file() and os.access(cmd_path, os.X_OK):
+                        return str(cmd_path)
+    except OSError:
+        pass
+    return None
+
+
+def find_conda(
+    *,
+    try_module_load: bool = True,
+    environ: dict[str, str] | None = None,
+    active_prefix: Path | None = None,
+) -> tuple[str | None, bool]:
     """
     Locate a usable conda/mamba executable.
 
     On DelftBlue, DHPC recommends *not* running `conda init` in ~/.bashrc; instead
     `miniconda3` (aliased to `miniforge3`) is provided via `module load miniconda3`.
+    When an environment is activated via `conda.sh`, `conda` is a shell function
+    rather than on PATH, so `CONDA_EXE` / `MAMBA_EXE` and `conda-meta/history`
+    are also checked.
 
     Returns:
         (conda_executable_path, loaded_via_module)
     """
+    env = environ if environ is not None else os.environ
+
+    # 1. Explicit CONDA_EXE / MAMBA_EXE exported by `conda.sh`
+    for var in ("MAMBA_EXE", "CONDA_EXE"):
+        exe_val = env.get(var)
+        if exe_val:
+            exe_path = Path(exe_val)
+            if exe_path.is_file() and os.access(exe_path, os.X_OK):
+                return str(exe_path), False
+
+    # 2. Direct lookup on PATH
+    search_path = env.get("PATH")
     for candidate in ("mamba", "conda"):
-        path = shutil.which(candidate)
+        path = shutil.which(candidate, path=search_path)
         if path:
             return path, False
 
-    # Check common user-space installations in $HOME and /scratch/$USER
+    # 3. Recover from active prefix's conda-meta/history (handles `PATH=~/conda_envs/nbody/bin:$PATH`)
+    history_prefixes: list[Path] = []
+    if active_prefix is not None:
+        history_prefixes.append(active_prefix)
+    if env.get("CONDA_PREFIX"):
+        history_prefixes.append(Path(env["CONDA_PREFIX"]))
+    if environ is None:
+        history_prefixes.append(Path(sys.prefix))
+    for pref in history_prefixes:
+        from_hist = _conda_exe_from_history(pref)
+        if from_hist:
+            return from_hist, False
+
+    # 4. Check common user-space installations in $HOME and /scratch/$USER
     user = get_current_username()
     home = Path.home()
     search_roots = [
@@ -285,11 +394,13 @@ def find_conda(*, try_module_load: bool = True) -> tuple[str | None, bool]:
             if candidate_path.is_file() and os.access(candidate_path, os.X_OK):
                 return str(candidate_path), False
 
-    # Probe Lmod / Environment Modules (`module load miniconda3` or `miniforge3`)
+    # 5. Probe Lmod / Environment Modules (`module load miniconda3` or `miniforge3`)
     if try_module_load and platform.system() != "Windows" and shutil.which("bash"):
         for mod_name in ("miniconda3", "miniforge3"):
             probe_script = (
                 "source /etc/profile >/dev/null 2>&1 || true; "
+                "source /etc/profile.d/modules.sh >/dev/null 2>&1 || true; "
+                "source /etc/profile.d/lmod.sh >/dev/null 2>&1 || true; "
                 f"module load {mod_name} >/dev/null 2>&1 && conda info --base"
             )
             try:
@@ -486,8 +597,21 @@ def install_python_packages(
         run_cmd([*pip_base, "torch"], env=env)
 
 
+def _find_env_local_mpi_launcher(target_python: Path) -> str | None:
+    """Locate ``mpiexec`` or ``mpirun`` strictly inside *target_python*'s own bin dir."""
+    env_bin = str(target_python.parent)
+    for candidate in ("mpiexec", "mpirun"):
+        found = shutil.which(candidate, path=env_bin)
+        if found:
+            return found
+    return None
+
+
 def find_mpi_launcher(target_python: Path) -> str | None:
     """Locate an MPI launcher (mpiexec or mpirun), preferring the target env's bin dir."""
+    local = _find_env_local_mpi_launcher(target_python)
+    if local:
+        return local
     env_bin = target_python.parent
     search_path = f"{env_bin}{os.pathsep}{os.environ.get('PATH', '')}"
     for candidate in ("mpiexec", "mpirun"):
@@ -501,7 +625,7 @@ def _has_importable_mpi4py(target_python: Path) -> bool:
     env = os.environ.copy()
     env["PATH"] = f"{target_python.parent}{os.pathsep}{env.get('PATH', '')}"
     res = subprocess.run(
-        [str(target_python), "-c", "from mpi4py import MPI"],
+        [str(target_python), "-c", "from mpi4py import MPI; MPI.Get_library_version()"],
         env=env,
         capture_output=True,
         text=True,
@@ -517,29 +641,82 @@ def install_mpi_packages(
     env_name: str | None = None,
     env_prefix: Path | None = None,
     no_cache: bool = False,
+    is_delftblue: bool = False,
     env: dict[str, str] | None = None,
 ) -> None:
     """Ensure mpi4py and a working MPI runtime are installed in the target environment."""
-    if _has_importable_mpi4py(target_python) and find_mpi_launcher(target_python) is not None:
+    detected_conda_prefix = env_prefix or _conda_prefix_for_python(target_python)
+    is_conda_target = (mode == "conda") or (detected_conda_prefix is not None)
+
+    # For Conda environments (especially on DelftBlue), require an env-local mpiexec/mpirun
+    # so compute nodes do not depend on an external `module load openmpi`.
+    launcher_ready = (
+        _find_env_local_mpi_launcher(target_python) is not None
+        if is_conda_target
+        else find_mpi_launcher(target_python) is not None
+    )
+    if _has_importable_mpi4py(target_python) and launcher_ready:
         print("[OK] mpi4py and MPI launcher are already available.")
         return
 
     print_header("Installing MPI runtime and mpi4py")
-    if mode == "conda" and conda_exe:
-        target_flag = ["-p", str(env_prefix)] if env_prefix is not None else ["-n", env_name or DEFAULT_ENV_NAME]
-        run_cmd(
-            [conda_exe, "install", "-y", *target_flag, "-c", "conda-forge", "mpi4py>=3.1"],
-            env=env,
+    if is_conda_target and conda_exe:
+        target_flag = (
+            ["-p", str(detected_conda_prefix)]
+            if detected_conda_prefix is not None
+            else ["-n", env_name or DEFAULT_ENV_NAME]
         )
+        conda_mpi_cmd = [
+            conda_exe,
+            "install",
+            "-y",
+            *target_flag,
+            "--override-channels",
+            "-c",
+            "conda-forge",
+            "mpi4py>=3.1",
+        ]
+        run_cmd(conda_mpi_cmd, env=env)
+
+        # If a stale/broken pip wheel shadowed conda-forge's mpi4py, clean & force-reinstall
+        if not _has_importable_mpi4py(target_python):
+            print("[INFO] Cleaning broken mpi4py artifacts and force-reinstalling from conda-forge...")
+            run_cmd(
+                [str(target_python), "-m", "pip", "uninstall", "-y", "mpi4py"],
+                check=False,
+                env=env,
+            )
+            run_cmd(
+                [
+                    conda_exe,
+                    "install",
+                    "-y",
+                    "--force-reinstall",
+                    *target_flag,
+                    "--override-channels",
+                    "-c",
+                    "conda-forge",
+                    "mpi4py>=3.1",
+                ],
+                env=env,
+            )
         return
 
-    # venv / current mode: pip builds mpi4py against system mpicc
+    # venv / non-conda current mode: pip builds mpi4py against system mpicc
     if not shutil.which("mpicc"):
-        print(
-            "[WARNING] 'mpicc' was not found on PATH. Installing mpi4py via pip requires a\n"
-            "          system MPI library (e.g. OpenMPI or MPICH) or using Conda mode\n"
-            "          (`python install.py --mode conda`), which bundles MPI via conda-forge."
-        )
+        if is_delftblue:
+            print(
+                "[WARNING] 'mpicc' was not found on PATH on DelftBlue.\n"
+                "          Either load DelftBlue's MPI stack first (`module load 2026 gpu openmpi`)\n"
+                "          or use Conda mode (`python install.py --mode conda`), which bundles\n"
+                "          both MPI (`mpiexec`) and `mpi4py` from conda-forge automatically."
+            )
+        else:
+            print(
+                "[WARNING] 'mpicc' was not found on PATH. Installing mpi4py via pip requires a\n"
+                "          system MPI library (e.g. OpenMPI or MPICH) or using Conda mode\n"
+                "          (`python install.py --mode conda`), which bundles MPI via conda-forge."
+            )
     pip_cmd = [str(target_python), "-m", "pip", "install"]
     if no_cache:
         pip_cmd.append("--no-cache-dir")
@@ -778,10 +955,17 @@ def resolve_default_conda_prefix(
     env_name: str,
     explicit_prefix: Path | None,
     scratch_dir: Path | None,
+    active_prefix: Path | None = None,
+    existing_home_prefix: Path | None = None,
 ) -> Path | None:
     """
     Determine whether to create a prefix-based Conda environment (`-p <prefix>`)
     or a standard named Conda environment (`-n <name>`).
+
+    When ``env_storage == 'auto'`` and the user already has a matching Conda
+    prefix active (e.g. ``~/conda_envs/nbody``), that prefix is reused in place
+    so packages such as ``mpi4py`` are installed into the active environment
+    rather than a separate ``/scratch`` directory.
     """
     if explicit_prefix is not None:
         return explicit_prefix.expanduser().resolve()
@@ -799,9 +983,19 @@ def resolve_default_conda_prefix(
         return None  # Standard named Conda env in default envs_dirs
 
     # env_storage == "auto"
+    if active_prefix is not None:
+        return active_prefix.expanduser().resolve()
+
     if is_delftblue:
-        if scratch_dir is not None:
-            return scratch_dir / "conda_envs" / env_name
+        scratch_candidate = (
+            (scratch_dir / "conda_envs" / env_name) if scratch_dir is not None else None
+        )
+        if scratch_candidate is not None and conda_prefix_env_exists(scratch_candidate):
+            return scratch_candidate
+        if existing_home_prefix is not None and conda_prefix_env_exists(existing_home_prefix):
+            return existing_home_prefix.expanduser().resolve()
+        if scratch_candidate is not None:
+            return scratch_candidate
         return Path.home() / "conda_envs" / env_name
 
     return None
@@ -944,7 +1138,11 @@ def main(argv: list[str] | None = None) -> int:
         print("GPU detected     : None (nvidia-smi not found); installing CPU-only stack.")
 
     # 3. Choose environment strategy (Conda / venv / current)
-    conda_exe, loaded_via_module = find_conda(try_module_load=True)
+    active_conda_prefix = detect_active_conda_prefix(args.env_name)
+    conda_exe, loaded_via_module = find_conda(
+        try_module_load=True,
+        active_prefix=active_conda_prefix,
+    )
     conda_base = get_conda_base_dir(conda_exe) if conda_exe else None
     if conda_exe and loaded_via_module:
         print(f"Conda located    : {conda_exe} (discovered via `module load miniconda3`)")
@@ -962,6 +1160,21 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
+        home_candidate = Path.home() / "conda_envs" / args.env_name
+        existing_home_prefix = (
+            home_candidate if conda_prefix_env_exists(home_candidate) else None
+        )
+        # Only pass active_conda_prefix for custom prefix envs (like ~/conda_envs/nbody on DelftBlue),
+        # not for standard named envs under <conda_base>/envs/<name>.
+        standard_named_dir = (conda_base / "envs" / args.env_name).resolve() if conda_base else None
+        reusable_active_prefix = (
+            active_conda_prefix
+            if (
+                active_conda_prefix is not None
+                and (is_delftblue or active_conda_prefix != standard_named_dir)
+            )
+            else None
+        )
         try:
             env_prefix = resolve_default_conda_prefix(
                 is_delftblue=is_delftblue,
@@ -969,12 +1182,16 @@ def main(argv: list[str] | None = None) -> int:
                 env_name=args.env_name,
                 explicit_prefix=args.prefix,
                 scratch_dir=scratch_dir,
+                active_prefix=reusable_active_prefix,
+                existing_home_prefix=existing_home_prefix,
             )
         except RuntimeError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
-        if is_delftblue and env_prefix is not None and scratch_dir is not None:
+        if reusable_active_prefix is not None and env_prefix == reusable_active_prefix:
+            print(f"Active Conda env : Reusing currently active prefix {env_prefix}")
+        elif is_delftblue and env_prefix is not None and scratch_dir is not None:
             if str(env_prefix).startswith(str(scratch_dir)):
                 print(
                     f"Env location     : {env_prefix}\n"
@@ -1011,6 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
         env_name=args.env_name,
         env_prefix=env_prefix,
         no_cache=args.no_cache,
+        is_delftblue=is_delftblue,
         env=install_env,
     )
 

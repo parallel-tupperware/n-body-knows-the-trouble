@@ -1041,6 +1041,68 @@ class TestInstallerDelftBlue(unittest.TestCase):
             )
             self.assertIsNone(prefix_local)
 
+            # Active ~/conda_envs/nbody prefix on DelftBlue is reused in place
+            fake_home_env = Path(tmp) / "home_user" / "conda_envs" / "nbody"
+            (fake_home_env / "conda-meta").mkdir(parents=True)
+            (fake_home_env / "bin").mkdir(parents=True)
+            fake_py = fake_home_env / "bin" / "python"
+            fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+
+            detected_active = install.detect_active_conda_prefix(
+                "nbody",
+                environ={"CONDA_PREFIX": str(fake_home_env)},
+                sys_prefix=fake_home_env,
+            )
+            self.assertEqual(detected_active, fake_home_env.resolve())
+            self.assertEqual(install._conda_prefix_for_python(fake_py), fake_home_env)
+
+            prefix_reused = install.resolve_default_conda_prefix(
+                is_delftblue=True,
+                env_storage="auto",
+                env_name="nbody",
+                explicit_prefix=None,
+                scratch_dir=scratch,
+                active_prefix=detected_active,
+            )
+            self.assertEqual(prefix_reused, fake_home_env.resolve())
+
+            # Existing ~/conda_envs/nbody is reused if /scratch/$USER/conda_envs/nbody doesn't exist yet
+            prefix_existing_home = install.resolve_default_conda_prefix(
+                is_delftblue=True,
+                env_storage="auto",
+                env_name="nbody",
+                explicit_prefix=None,
+                scratch_dir=scratch,
+                active_prefix=None,
+                existing_home_prefix=fake_home_env,
+            )
+            self.assertEqual(prefix_existing_home, fake_home_env.resolve())
+
+            # find_conda discovers conda via CONDA_EXE or conda-meta/history even off PATH
+            fake_conda_root = Path(tmp) / "apps" / "miniforge3"
+            (fake_conda_root / "bin").mkdir(parents=True)
+            fake_conda_bin = fake_conda_root / "bin" / "conda"
+            fake_conda_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_conda_bin.chmod(0o755)
+
+            found_env, _ = install.find_conda(
+                try_module_load=False,
+                environ={"CONDA_EXE": str(fake_conda_bin), "PATH": ""},
+            )
+            self.assertEqual(found_env, str(fake_conda_bin))
+
+            (fake_home_env / "conda-meta" / "history").write_text(
+                f"==> 2026-12-10 <==\n# cmd: {fake_conda_bin} create -p {fake_home_env}\n",
+                encoding="utf-8",
+            )
+            found_hist, _ = install.find_conda(
+                try_module_load=False,
+                environ={"PATH": ""},
+                active_prefix=fake_home_env,
+            )
+            self.assertEqual(found_hist, str(fake_conda_bin))
+
     def test_delftblue_login_node_cuda_selection_and_sbatch_template(self):
         # Login node has driver_cuda=None; DelftBlue still selects CUDA 12 wheels for V100/A100
         torch_tag, numba_extra = install.select_cuda_tags(None, is_delftblue=True)
@@ -1077,6 +1139,7 @@ class TestRooflineModel(unittest.TestCase):
             "delftblue-visual",
             "delftblue-login",
             "laptop-ryzen7-pro-6850u",
+            "workstation-xeon-e5-2680v3",
         }
         self.assertEqual(set(roofline.SYSTEM_PROFILES.keys()), expected_ids)
 
@@ -1093,6 +1156,10 @@ class TestRooflineModel(unittest.TestCase):
         self.assertAlmostEqual(lap.cpu_peak_fp64_gflops, 8 * 2.7 * 16)
         self.assertAlmostEqual(lap.cpu_per_core_fp64_gflops, 43.2)
 
+        xeon = roofline.SYSTEM_PROFILES["workstation-xeon-e5-2680v3"]
+        self.assertAlmostEqual(xeon.cpu_peak_fp64_gflops, 12 * 2.5 * 16)
+        self.assertAlmostEqual(xeon.cpu_mem_bw_gbs, 68.0)
+
     def test_auto_detection_of_every_delftblue_node_and_laptop(self):
         # 1. Laptop Ryzen 7 PRO 6850U
         det_lap = roofline.detect_system_profile(
@@ -1105,6 +1172,17 @@ class TestRooflineModel(unittest.TestCase):
         )
         self.assertEqual(det_lap.profile.system_id, "laptop-ryzen7-pro-6850u")
         self.assertEqual(det_lap.active_cpu_cores, 8)
+
+        det_xeon = roofline.detect_system_profile(
+            cpu_brand="Intel(R) Xeon(R) CPU E5-2680 v3 @ 2.50GHz",
+            physical_cores=12,
+            total_ram_gb=80.0,
+            gpu_name="NVIDIA T400",
+            hostname="my-workstation",
+            environ={},
+        )
+        self.assertEqual(det_xeon.profile.system_id, "workstation-xeon-e5-2680v3")
+        self.assertEqual(det_xeon.active_cpu_cores, 12)
 
         # 2. DelftBlue compute-p1 vs memory-a vs memory-b (distinguished by RAM)
         for ram, expected in (
@@ -1214,6 +1292,7 @@ class TestRooflineModel(unittest.TestCase):
         self.assertIn("delftblue-compute-p1", res.stdout)
         self.assertIn("delftblue-gpu-a100", res.stdout)
         self.assertIn("laptop-ryzen7-pro-6850u", res.stdout)
+        self.assertIn("workstation-xeon-e5-2680v3", res.stdout)
 
 
 if __name__ == "__main__":

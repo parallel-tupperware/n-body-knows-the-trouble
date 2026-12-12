@@ -2,9 +2,11 @@
 __pycache__/
 *.py[cod]
 
-# Simulation data and video outputs
+# Simulation data, benchmark plots, and video outputs
 results/*.npy
 renders/*.mp4
+*.png
+*.csv
 !results/.gitkeep
 !renders/.gitkeep
 !benchmarks/.gitkeep
