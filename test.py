@@ -898,6 +898,59 @@ class TestBenchmarkTool(unittest.TestCase):
                 self.assertTrue(os.path.isfile(path), msg=f"Missing expected output: {path}")
                 self.assertGreater(os.path.getsize(path), 0)
 
+    def test_benchmark_save_flag_saves_all_runs_with_descriptive_names(self):
+        self.assertEqual(
+            bench.build_run_filename(
+                "gpu-numba", 1000, 100, 0.05, 2, "20261212_160000"
+            ),
+            "gpu-numba_N1000_T100_dt0.05_rep2_20261212_160000.npy",
+        )
+        self.assertEqual(
+            bench.build_run_filename(
+                "cpu-mpi-even-full", 500, 50, 0.02, 1, "20261212_160000", mpi_ranks=4
+            ),
+            "cpu-mpi-even-full_ranks4_N500_T50_dt0.02_rep1_20261212_160000.npy",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            save_dir = os.path.join(tmp, "sim_runs")
+            csv_out = os.path.join(tmp, "scaling.csv")
+            plot_out = os.path.join(tmp, "scaling.png")
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_DIR / "bench.py"),
+                    "--processor", "cpu-serial", "cpu-serial-barnes-hutt",
+                    "--n-bodies", "10", "16",
+                    "--n-timesteps", "3",
+                    "--dt", "0.05",
+                    "--repeats", "2",
+                    "--warmup", "1",
+                    "--save",
+                    "--save-dir", save_dir,
+                    "--output-data", csv_out,
+                    "--output-plot", plot_out,
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            saved = sorted(Path(save_dir).glob("*.npy"))
+            # 2 processors x 2 N values x 2 repeats = 8 files (warmup excluded)
+            self.assertEqual(len(saved), 8)
+            names = [p.name for p in saved]
+            for proc in ("cpu-serial", "cpu-serial-barnes-hutt"):
+                for n_val, expected_shape in ((10, (2, 10, 4)), (16, (2, 16, 4))):
+                    for rep in (1, 2):
+                        prefix = f"{proc}_N{n_val}_T3_dt0.05_rep{rep}_"
+                        matches = [p for p in saved if p.name.startswith(prefix)]
+                        self.assertEqual(len(matches), 1, msg=f"Missing {prefix} in {names}")
+                        arr = np.load(matches[0])
+                        self.assertEqual(arr.shape, expected_shape)
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  7. Installer & DelftBlue HPC Configuration Tests

@@ -216,20 +216,31 @@ class GenericModel(ABC):
         self.evaluate(save=save, verbose=verbose)
         return self.Pos
 
-    def save(self, directory: str = "results") -> str:
+    def save(
+        self,
+        directory: str = "results",
+        filename: str | None = None,
+        *,
+        verbose: bool = True,
+    ) -> str:
         """
-        Persist ``self.Pos`` to ``<directory>/<datetime>_<uuid>.npy``.
+        Persist ``self.Pos`` to ``<directory>/<filename>`` (or
+        ``<directory>/<datetime>_<uuid>.npy`` when *filename* is omitted).
 
         Returns the path to the saved file.
         """
         os.makedirs(directory, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        unique_id = uuid.uuid4().hex[:8]
-        filename = f"{timestamp}_{unique_id}.npy"
+        if filename is None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            unique_id = uuid.uuid4().hex[:8]
+            filename = f"{timestamp}_{unique_id}.npy"
+        elif not filename.endswith(".npy"):
+            filename = f"{filename}.npy"
         path = os.path.join(directory, filename)
         np.save(path, self.Pos)
         self._result_file = path
-        print(f"Results saved → {path}")
+        if verbose:
+            print(f"Results saved → {path}")
         return path
 
     @property

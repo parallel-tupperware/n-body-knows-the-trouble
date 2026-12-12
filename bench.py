@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime
 import json
 import os
 import shutil
@@ -371,8 +372,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="benchmarks/scaling_data.csv",
         help="Path where CSV benchmark results will be saved (default: benchmarks/scaling_data.csv).",
     )
+    parser.add_argument(
+        "--save",
+        action="store_true",
+        help="Save simulation trajectory (.npy) for every timed benchmark run using a descriptive run filename.",
+    )
+    parser.add_argument(
+        "--save-dir",
+        type=str,
+        default="results",
+        help="Directory where simulation .npy files are saved when --save is set (default: results).",
+    )
     parser.add_argument("--_mpi-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--_mpi-worker-out", type=str, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--_run-timestamp", type=str, default=None, help=argparse.SUPPRESS)
     return parser
 
 
@@ -455,13 +468,46 @@ def _is_cuda_oom(exc: BaseException) -> bool:
     return False
 
 
-def _evaluate_once(processor: str, n_bodies: int, args: argparse.Namespace) -> dict:
+def build_run_filename(
+    processor: str,
+    n_bodies: int,
+    n_timesteps: int,
+    dt: float,
+    repeat_idx: int,
+    run_timestamp: str,
+    *,
+    mpi_ranks: int | None = None,
+) -> str:
+    """Build a descriptive ``.npy`` filename identifying an exact benchmark run."""
+    parts = [processor]
+    if is_mpi_processor(processor) and mpi_ranks is not None:
+        parts.append(f"ranks{mpi_ranks}")
+    parts.extend([
+        f"N{n_bodies}",
+        f"T{n_timesteps}",
+        f"dt{dt:g}",
+        f"rep{repeat_idx}",
+        run_timestamp,
+    ])
+    return "_".join(parts) + ".npy"
+
+
+def _evaluate_once(
+    processor: str,
+    n_bodies: int,
+    args: argparse.Namespace,
+    *,
+    save_dir: str | None = None,
+    save_filename: str | None = None,
+    save_on_root: bool = True,
+) -> dict:
     """Run a single model evaluation with proper GPU synchronization and VRAM tracking."""
     gpu = is_gpu_processor(processor)
     if gpu:
         _gpu_sync_and_reset_memory(processor)
 
-    stats = _make_model(processor, n_bodies, args).evaluate(save=False, verbose=False)
+    model = _make_model(processor, n_bodies, args)
+    stats = model.evaluate(save=False, verbose=False)
 
     if gpu:
         stats["peak_gpu_mem_mb"] = _gpu_finish_and_read_peak_mb(
@@ -469,6 +515,11 @@ def _evaluate_once(processor: str, n_bodies: int, args: argparse.Namespace) -> d
         )
     else:
         stats["peak_gpu_mem_mb"] = 0.0
+
+    if save_dir is not None and save_filename is not None and save_on_root:
+        stats["saved_file"] = model.save(
+            directory=save_dir, filename=save_filename, verbose=False
+        )
 
     return stats
 
@@ -536,10 +587,10 @@ def _run_benchmark_in_process(
     *,
     quiet: bool = False,
     detected: DetectedSystem | None = None,
-) -> tuple[list[dict] | None, str | None, int | None]:
+) -> tuple[list[dict] | None, str | None, int | None, list[str]]:
     """
     Execute the benchmark suite for a single processor in the current process
-    (or active MPI communicator). Returns ``(results, skip_reason, mpi_ranks)``.
+    (or active MPI communicator). Returns ``(results, skip_reason, mpi_ranks, saved_files)``.
     """
     model_cls = ModelFactory.get_model_class(processor)
     expected_big_o = getattr(model_cls, "EXPECTED_COMPLEXITY", "O(N^2)")
@@ -580,10 +631,14 @@ def _run_benchmark_in_process(
     except Exception as exc:
         if not quiet and is_root:
             print(f"\n[SKIPPED] {processor} ({model_cls.__name__}): {exc}")
-        return None, str(exc), mpi_ranks
+        return None, str(exc), mpi_ranks, []
 
     device_label = "GPU" if gpu else "CPU"
     results: list[dict] = []
+    saved_files: list[str] = []
+    save_enabled = bool(getattr(args, "save", False))
+    save_dir = getattr(args, "save_dir", "results")
+    run_timestamp = getattr(args, "_run_timestamp", None) or datetime.now().strftime("%Y%m%d_%H%M%S")
     header = ""
     if not quiet and is_root:
         header = _print_processor_header(
@@ -604,8 +659,30 @@ def _run_benchmark_in_process(
             pairs_m_rates = []
             body_steps_rates = []
 
-            for _ in range(args.repeats):
-                stats = _evaluate_once(processor, N, args)
+            for rep_idx in range(1, args.repeats + 1):
+                save_filename = (
+                    build_run_filename(
+                        processor,
+                        N,
+                        args.n_timesteps,
+                        args.dt,
+                        rep_idx,
+                        run_timestamp,
+                        mpi_ranks=mpi_ranks,
+                    )
+                    if save_enabled
+                    else None
+                )
+                stats = _evaluate_once(
+                    processor,
+                    N,
+                    args,
+                    save_dir=save_dir if save_enabled else None,
+                    save_filename=save_filename,
+                    save_on_root=is_root,
+                )
+                if "saved_file" in stats:
+                    saved_files.append(str(stats["saved_file"]))
                 wall_times.append(stats["wall_time_s"])
                 cpu_times.append(stats["cpu_time_s"])
                 step_times.append(stats["time_per_step_ms"])
@@ -663,12 +740,16 @@ def _run_benchmark_in_process(
 
     if not quiet and is_root:
         print("─" * len(header) + "\n")
-    return (results if results else None), None, mpi_ranks
+        for path in saved_files:
+            print(f"Results saved → {path}")
+        if saved_files:
+            print()
+    return (results if results else None), None, mpi_ranks, saved_files
 
 
 def _run_mpi_worker(processor: str, args: argparse.Namespace) -> None:
     """Internal MPI worker entry point launched via mpiexec/mpirun by bench.py."""
-    results, skip_reason, mpi_ranks = _run_benchmark_in_process(
+    results, skip_reason, mpi_ranks, saved_files = _run_benchmark_in_process(
         processor, args, quiet=True
     )
     is_root = True
@@ -686,6 +767,7 @@ def _run_mpi_worker(processor: str, args: argparse.Namespace) -> None:
             "results": results,
             "error": skip_reason,
             "mpi_ranks": mpi_ranks,
+            "saved_files": saved_files,
         }
         with open(args._mpi_worker_out, "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -745,6 +827,11 @@ def _run_mpi_benchmark_subprocess(
         "--hilbert-rebalance-every",
         str(getattr(args, "hilbert_rebalance_every", DEFAULT_HILBERT_REBALANCE_EVERY)),
     ]
+    run_timestamp = getattr(args, "_run_timestamp", None)
+    if run_timestamp:
+        base_worker_args.extend(["--_run-timestamp", str(run_timestamp)])
+    if getattr(args, "save", False):
+        base_worker_args.extend(["--save", "--save-dir", str(getattr(args, "save_dir", "results"))])
 
     env = os.environ.copy()
     env_bin = Path(sys.executable).resolve().parent
@@ -797,6 +884,11 @@ def _run_mpi_benchmark_subprocess(
         for entry in results:
             _print_result_row(entry, gpu=False)
         print("─" * len(header) + "\n")
+        saved_files = payload.get("saved_files") or []
+        for path in saved_files:
+            print(f"Results saved → {path}")
+        if saved_files:
+            print()
         return results
     finally:
         if os.path.exists(out_path):
@@ -825,7 +917,7 @@ def run_benchmark_for_processor(
                 processor, args, launcher, detected=active_sys
             )
 
-    results, _, _ = _run_benchmark_in_process(
+    results, _, _, _ = _run_benchmark_in_process(
         processor, args, quiet=False, detected=active_sys
     )
     return results
@@ -1144,6 +1236,9 @@ def main(argv: list[str] | None = None) -> None:
     if args._mpi_worker:
         _run_mpi_worker(processors[0], args)
         return
+
+    if not getattr(args, "_run_timestamp", None):
+        args._run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     mpi_info = _mpi_env_rank_size()
     is_root = (mpi_info is None) or (mpi_info[0] == 0)
