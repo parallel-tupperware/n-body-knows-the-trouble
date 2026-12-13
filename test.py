@@ -52,6 +52,8 @@ from models import (
     CPUMPIHilbertFullModel,
     CPUMPIHilbertSymmetricModel,
     CPUMPINumbaSymmetricModel,
+    CPUNumbaBarnesHuttModel,
+    CPUNumbaFMMModel,
     CPUNumbaUpperTriangleModel,
     CPUSerialBarnesHuttModel,
     CPUSerialFMMModel,
@@ -63,6 +65,7 @@ from models import (
     GPUNumbaModel,
     GPUPyTorchNaiveModel,
     GPUPyTorchUpperTriangleModel,
+    build_fmm_sparse_tables,
     folded_cyclic_rows,
     hilbert_indices_2d,
     partition_counts_and_displs,
@@ -211,6 +214,8 @@ class TestGenericModelAndFactory(unittest.TestCase):
             "cpu-serial-barnes-hutt",
             "cpu-serial-fmm",
             "cpu-numba-upper-triangle",
+            "cpu-numba-barnes-hutt",
+            "cpu-numba-fmm",
             "cpu-mpi-even-full",
             "cpu-mpi-even-symmetric",
             "cpu-mpi-hilbert-full",
@@ -267,6 +272,36 @@ class TestGenericModelAndFactory(unittest.TestCase):
         self.assertEqual(mpi_model.hilbert_rebalance_every, 5)
         self.assertEqual(mpi_model.mG, 0.2)
         self.assertEqual(mpi_model.r0, 0.08)
+
+        nb_bh = ModelFactory.from_args(
+            argparse.Namespace(
+                processor="cpu-numba-barnes-hutt",
+                initial_condition=None,
+                n_bodies=12,
+                dt=0.05,
+                n_timesteps=3,
+                theta=0.35,
+            )
+        )
+        self.assertIsInstance(nb_bh, CPUNumbaBarnesHuttModel)
+        self.assertEqual(nb_bh.theta, 0.35)
+        self.assertEqual(nb_bh.EXPECTED_COMPLEXITY, "O(N log N)")
+
+        nb_fmm = ModelFactory.from_args(
+            argparse.Namespace(
+                processor="cpu-numba-fmm",
+                initial_condition=None,
+                n_bodies=12,
+                dt=0.05,
+                n_timesteps=3,
+                theta=0.45,
+                fmm_order=6,
+            )
+        )
+        self.assertIsInstance(nb_fmm, CPUNumbaFMMModel)
+        self.assertEqual(nb_fmm.theta, 0.45)
+        self.assertEqual(nb_fmm.order, 6)
+        self.assertEqual(nb_fmm.EXPECTED_COMPLEXITY, "O(N)")
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -344,6 +379,77 @@ class TestCPUSolversAndPhysics(unittest.TestCase):
         nb_model.solve(save=False, verbose=False)
         self.assertTrue(np.all(np.isfinite(nb_model.Pos)))
         np.testing.assert_allclose(nb_model.Pos, ref.Pos, rtol=1e-6, atol=1e-6)
+
+    def test_fmm_sparse_tables_match_serial_dense_tables(self):
+        pos = _make_deterministic_positions(10, seed=41)
+        serial_fmm = CPUSerialFMMModel(pos.copy(), dt=0.05, n_timesteps=1, order=5)
+        sparse = build_fmm_sparse_tables(5)
+
+        K = serial_fmm._n_terms
+        self.assertEqual(sparse["n_terms"], K)
+        np.testing.assert_array_equal(sparse["alpha_arr"], serial_fmm._alpha_arr)
+        np.testing.assert_array_equal(sparse["beta_arr"], serial_fmm._beta_arr)
+
+        # Reconstruct dense matrices from sparse lists and verify exact match
+        C_m2l = np.zeros((K, K), dtype=float)
+        U_m2l = np.zeros((K, K), dtype=int)
+        V_m2l = np.zeros((K, K), dtype=int)
+        for idx in range(len(sparse["m2l_i"])):
+            i, j = int(sparse["m2l_i"][idx]), int(sparse["m2l_j"][idx])
+            C_m2l[i, j] = sparse["m2l_c"][idx]
+            U_m2l[i, j] = sparse["m2l_u"][idx]
+            V_m2l[i, j] = sparse["m2l_v"][idx]
+        np.testing.assert_allclose(C_m2l, serial_fmm._C_m2l)
+        np.testing.assert_array_equal(U_m2l, serial_fmm._U_m2l)
+        np.testing.assert_array_equal(V_m2l, serial_fmm._V_m2l)
+
+        C_m2m = np.zeros((K, K), dtype=float)
+        for idx in range(len(sparse["m2m_i"])):
+            C_m2m[int(sparse["m2m_i"][idx]), int(sparse["m2m_j"][idx])] = sparse["m2m_c"][idx]
+        np.testing.assert_allclose(C_m2m, serial_fmm._C_m2m)
+
+        C_l2l = np.zeros((K, K), dtype=float)
+        for idx in range(len(sparse["l2l_i"])):
+            C_l2l[int(sparse["l2l_i"][idx]), int(sparse["l2l_j"][idx])] = sparse["l2l_c"][idx]
+        np.testing.assert_allclose(C_l2l, serial_fmm._C_l2l)
+
+    @unittest.skipUnless(HAS_NUMBA, "numba is not installed")
+    def test_cpu_numba_barnes_hutt_matches_serial(self):
+        pos = _make_deterministic_positions(24, seed=37)
+        ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=10)
+        ref.solve(save=False, verbose=False)
+
+        # Exact mode (theta = 0.0) must match direct O(N^2) serial solver
+        nb_exact = CPUNumbaBarnesHuttModel(pos.copy(), dt=0.05, n_timesteps=10, theta=0.0)
+        nb_exact.solve(save=False, verbose=False)
+        self.assertTrue(np.all(np.isfinite(nb_exact.Pos)))
+        np.testing.assert_allclose(nb_exact.Pos, ref.Pos, rtol=1e-10, atol=1e-10)
+
+        # Approximate mode (theta = 0.5) must match CPUSerialBarnesHuttModel closely
+        serial_bh = CPUSerialBarnesHuttModel(pos.copy(), dt=0.05, n_timesteps=10, theta=0.5)
+        serial_bh.solve(save=False, verbose=False)
+        nb_bh = CPUNumbaBarnesHuttModel(pos.copy(), dt=0.05, n_timesteps=10, theta=0.5)
+        nb_bh.solve(save=False, verbose=False)
+        self.assertTrue(np.all(np.isfinite(nb_bh.Pos)))
+        np.testing.assert_allclose(nb_bh.Pos, serial_bh.Pos, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(nb_bh.Vel, serial_bh.Vel, rtol=1e-10, atol=1e-10)
+
+    @unittest.skipUnless(HAS_NUMBA, "numba is not installed")
+    def test_cpu_numba_fmm_matches_serial(self):
+        pos = _make_deterministic_positions(32, seed=43)
+        ref = CPUSerialModel(pos.copy(), dt=0.05, n_timesteps=8)
+        ref.solve(save=False, verbose=False)
+
+        serial_fmm = CPUSerialFMMModel(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5, order=5)
+        serial_fmm.solve(save=False, verbose=False)
+
+        nb_fmm = CPUNumbaFMMModel(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5, order=5)
+        nb_fmm.solve(save=False, verbose=False)
+        self.assertEqual(nb_fmm.Pos.shape, (2, 32, 9))
+        self.assertTrue(np.all(np.isfinite(nb_fmm.Pos)))
+        np.testing.assert_allclose(nb_fmm.Pos, serial_fmm.Pos, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(nb_fmm.Vel, serial_fmm.Vel, rtol=1e-10, atol=1e-10)
+        self.assertLess(np.max(np.abs(nb_fmm.Pos - ref.Pos)), 1e-2)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -893,7 +999,10 @@ class TestBenchmarkTool(unittest.TestCase):
         self.assertIn("gpu-pytorch-naive", gpu_procs)
         self.assertIn("gpu-pytorch-upper-triangle", gpu_procs)
         self.assertIn("gpu-numba", gpu_procs)
-        self.assertIn("cpu-numba-upper-triangle", bench.resolve_processors(["cpu-all"]))
+        cpu_procs = bench.resolve_processors(["cpu-all"])
+        self.assertIn("cpu-numba-upper-triangle", cpu_procs)
+        self.assertIn("cpu-numba-barnes-hutt", cpu_procs)
+        self.assertIn("cpu-numba-fmm", cpu_procs)
         self.assertEqual(
             bench.resolve_processors(["cpu-mpi-all"]),
             [

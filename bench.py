@@ -81,6 +81,8 @@ PALETTE: dict[str, tuple[str, str]] = {
     "cpu-serial-barnes-hutt": ("#2980b9", "s"),
     "cpu-serial-fmm": ("#27ae60", "^"),
     "cpu-numba-upper-triangle": ("#16a085", "P"),
+    "cpu-numba-barnes-hutt": ("#3498db", "p"),
+    "cpu-numba-fmm": ("#2ecc71", "<"),
     "cpu-mpi-even-full": ("#1f77b4", "o"),
     "cpu-mpi-even-symmetric": ("#17becf", "s"),
     "cpu-mpi-hilbert-full": ("#9467bd", "^"),
@@ -599,9 +601,14 @@ def _print_processor_header(
     print(f" Timesteps (T)       : {args.n_timesteps} (dt = {args.dt})")
     if mpi_ranks is not None:
         print(f" MPI ranks           : {mpi_ranks}")
-    if processor in ("cpu-serial-barnes-hutt", "cpu-serial-fmm"):
+    if processor in (
+        "cpu-serial-barnes-hutt",
+        "cpu-serial-fmm",
+        "cpu-numba-barnes-hutt",
+        "cpu-numba-fmm",
+    ):
         print(f" Opening angle theta : {args.theta}")
-    if processor == "cpu-serial-fmm":
+    if processor in ("cpu-serial-fmm", "cpu-numba-fmm"):
         print(f" FMM expansion order : {args.fmm_order}")
     if processor in ("cpu-mpi-hilbert-full", "cpu-mpi-hilbert-symmetric"):
         print(

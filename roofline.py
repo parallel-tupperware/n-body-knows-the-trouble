@@ -1125,16 +1125,17 @@ def estimate_solver_work_and_traffic(
         )
         force_bytes = n_force_evals * bytes_per_eval
 
-    elif processor == "cpu-serial-barnes-hutt":
+    elif processor in ("cpu-serial-barnes-hutt", "cpu-numba-barnes-hutt"):
         eff_theta = max(theta, 0.25)
         interactions_per_body = min(
             max(1.0, N - 1.0),
             max(4.0, (2.5 / (eff_theta * eff_theta)) * math.log2(max(2.0, N))),
         )
         force_flops = n_force_evals * (N * interactions_per_body * 16.0 + 12.0 * N * math.log2(max(2.0, N)))
-        force_bytes = n_force_evals * (N * interactions_per_body * 48.0 + 32.0 * N)
+        bytes_per_node = 32.0 if processor == "cpu-numba-barnes-hutt" else 48.0
+        force_bytes = n_force_evals * (N * interactions_per_body * bytes_per_node + 32.0 * N)
 
-    elif processor == "cpu-serial-fmm":
+    elif processor in ("cpu-serial-fmm", "cpu-numba-fmm"):
         p = float(max(1, fmm_order))
         near_per_body = min(max(1.0, N - 1.0), 24.0)
         force_flops = n_force_evals * N * (36.0 * p * p + 15.0 * near_per_body)

@@ -7,6 +7,8 @@ from .cpu_serial_model import CPUSerialModel
 from .cpu_serial_barnes_hutt_model import CPUSerialBarnesHuttModel
 from .cpu_serial_fmm_model import CPUSerialFMMModel
 from .cpu_numba_upper_triangle_model import CPUNumbaUpperTriangleModel
+from .cpu_numba_barnes_hutt_model import CPUNumbaBarnesHuttModel
+from .cpu_numba_fmm_model import CPUNumbaFMMModel, build_fmm_sparse_tables
 from .cpu_mpi_base import (
     CPUMPIBaseModel,
     DEFAULT_HILBERT_ORDER,
@@ -34,6 +36,9 @@ __all__ = [
     "CPUSerialBarnesHuttModel",
     "CPUSerialFMMModel",
     "CPUNumbaUpperTriangleModel",
+    "CPUNumbaBarnesHuttModel",
+    "CPUNumbaFMMModel",
+    "build_fmm_sparse_tables",
     "CPUMPIBaseModel",
     "CPUMPIEvenFullModel",
     "CPUMPIEvenSymmetricModel",

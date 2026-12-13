@@ -3,6 +3,8 @@ from models.cpu_serial_model import CPUSerialModel
 from models.cpu_serial_barnes_hutt_model import CPUSerialBarnesHuttModel
 from models.cpu_serial_fmm_model import CPUSerialFMMModel
 from models.cpu_numba_upper_triangle_model import CPUNumbaUpperTriangleModel
+from models.cpu_numba_barnes_hutt_model import CPUNumbaBarnesHuttModel
+from models.cpu_numba_fmm_model import CPUNumbaFMMModel
 from models.cpu_mpi_even_full_model import CPUMPIEvenFullModel
 from models.cpu_mpi_even_symmetric_model import CPUMPIEvenSymmetricModel
 from models.cpu_mpi_hilbert_full_model import CPUMPIHilbertFullModel
@@ -19,6 +21,8 @@ class ModelFactory:
         "cpu-serial-barnes-hutt": CPUSerialBarnesHuttModel,
         "cpu-serial-fmm": CPUSerialFMMModel,
         "cpu-numba-upper-triangle": CPUNumbaUpperTriangleModel,
+        "cpu-numba-barnes-hutt": CPUNumbaBarnesHuttModel,
+        "cpu-numba-fmm": CPUNumbaFMMModel,
         "cpu-mpi-even-full": CPUMPIEvenFullModel,
         "cpu-mpi-even-symmetric": CPUMPIEvenSymmetricModel,
         "cpu-mpi-hilbert-full": CPUMPIHilbertFullModel,
@@ -71,9 +75,14 @@ class ModelFactory:
             kwargs["r0"] = args.r0
         if side_len is not None:
             kwargs["side_len"] = side_len
-        if args.processor in ("cpu-serial-barnes-hutt", "cpu-serial-fmm") and getattr(args, "theta", None) is not None:
+        if args.processor in (
+            "cpu-serial-barnes-hutt",
+            "cpu-serial-fmm",
+            "cpu-numba-barnes-hutt",
+            "cpu-numba-fmm",
+        ) and getattr(args, "theta", None) is not None:
             kwargs["theta"] = args.theta
-        if args.processor == "cpu-serial-fmm" and getattr(args, "fmm_order", None) is not None:
+        if args.processor in ("cpu-serial-fmm", "cpu-numba-fmm") and getattr(args, "fmm_order", None) is not None:
             kwargs["order"] = args.fmm_order
         if args.processor in ("cpu-mpi-hilbert-full", "cpu-mpi-hilbert-symmetric"):
             if getattr(args, "hilbert_order", None) is not None:
