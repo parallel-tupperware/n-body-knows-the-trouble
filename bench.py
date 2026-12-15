@@ -458,6 +458,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional override for probed CPU FP64 peak compute ceiling (GFLOP/s).",
     )
     parser.add_argument(
+        "--roofline-cpu-fp32-gflops",
+        type=float,
+        default=None,
+        help="Optional override for probed CPU FP32 peak compute ceiling (GFLOP/s).",
+    )
+    parser.add_argument(
         "--roofline-bw-gbs",
         type=float,
         default=None,
@@ -917,6 +923,7 @@ def _resolve_detected_system(
         probe_gpu=probe_gpu,
         run_probe=run_probe,
         peak_cpu_fp64_gflops_override=getattr(args, "roofline_peak_gflops", None),
+        peak_cpu_fp32_gflops_override=getattr(args, "roofline_cpu_fp32_gflops", None),
         peak_cpu_bw_gbs_override=getattr(args, "roofline_bw_gbs", None),
         peak_gpu_fp32_gflops_override=getattr(args, "roofline_gpu_peak_gflops", None),
         peak_gpu_bw_gbs_override=getattr(args, "roofline_gpu_bw_gbs", None),
@@ -1421,7 +1428,13 @@ def plot_benchmark_slides(
 
     saved_paths: list[str] = []
     hw_tag = detected.hardware_label(scope=plot_scope)
-    subtitle = f"{hw_tag}  |  T = {n_timesteps} steps, dt = {dt}"
+    precisions = sorted({
+        str(r.get("precision", "FP32")).upper()
+        for rows in results_by_proc.values()
+        for r in rows
+    })
+    prec_str = "/".join(precisions) if precisions else "FP32"
+    subtitle = f"{hw_tag}  |  Precision: {prec_str}  |  T = {n_timesteps} steps, dt = {dt}"
 
     def _save_fig(fig, filename: str) -> None:
         out_path = os.path.join(output_dir, filename)

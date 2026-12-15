@@ -60,6 +60,8 @@ class HardwareProfile:
     cpu_mem_bw_gbs: float               # Probed (or estimated) CPU DRAM bandwidth (GB/s)
     cpu_probed_fp64_gflops: float = 0.0 # Empirically probed active-core FP64 peak (GFLOP/s)
     cpu_probed_1core_fp64_gflops: float = 0.0  # Empirically probed 1-core FP64 peak (GFLOP/s)
+    cpu_probed_fp32_gflops: float = 0.0 # Empirically probed active-core FP32 peak (GFLOP/s)
+    cpu_probed_1core_fp32_gflops: float = 0.0  # Empirically probed 1-core FP32 peak (GFLOP/s)
     cpu_probe_method: str = ""
     # Single-GPU accelerator specifications (matching 1-GPU solvers)
     gpu_model: str | None = None
@@ -98,8 +100,36 @@ class HardwareProfile:
         return self.cpu_cores * self.cpu_arch_per_core_fp64_gflops
 
     @property
+    def cpu_arch_per_core_fp32_gflops(self) -> float:
+        return self.base_clock_ghz * self.fp32_flops_per_cycle
+
+    @property
+    def cpu_per_core_fp32_gflops(self) -> float:
+        if self.cpu_probed_1core_fp32_gflops > 0:
+            return self.cpu_probed_1core_fp32_gflops
+        if self.cpu_probed_1core_fp64_gflops > 0:
+            return 2.0 * self.cpu_probed_1core_fp64_gflops
+        return self.cpu_arch_per_core_fp32_gflops
+
+    @property
+    def cpu_peak_fp32_gflops(self) -> float:
+        if self.cpu_probed_fp32_gflops > 0:
+            return self.cpu_probed_fp32_gflops
+        if self.cpu_probed_fp64_gflops > 0:
+            return 2.0 * self.cpu_probed_fp64_gflops
+        return self.cpu_cores * self.cpu_arch_per_core_fp32_gflops
+
+    @property
+    def cpu_arch_peak_fp32_gflops(self) -> float:
+        return self.cpu_cores * self.cpu_arch_per_core_fp32_gflops
+
+    @property
     def cpu_ridge_fp64(self) -> float:
         return self.cpu_peak_fp64_gflops / self.cpu_mem_bw_gbs if self.cpu_mem_bw_gbs > 0 else 0.0
+
+    @property
+    def cpu_ridge_fp32(self) -> float:
+        return self.cpu_peak_fp32_gflops / self.cpu_mem_bw_gbs if self.cpu_mem_bw_gbs > 0 else 0.0
 
     @property
     def gpu_ridge_fp32(self) -> float:
@@ -108,6 +138,23 @@ class HardwareProfile:
     @property
     def gpu_ridge_fp64(self) -> float:
         return self.gpu_fp64_gflops / self.gpu_mem_bw_gbs if self.gpu_mem_bw_gbs > 0 else 0.0
+
+
+def _scale_core_peak(one_core: float, active_peak: float, used: int, avail: int) -> float:
+    """
+    Smoothly interpolate compute peak for *used* cores in ``[1, avail]`` between
+    probed ``1-core`` and ``active_cores`` peaks using power-law scaling
+    ``one_core * used**alpha`` so turbo droop is modeled smoothly and every
+    distinct core count receives a distinct monotonic ceiling.
+    """
+    if used <= 1:
+        return one_core
+    if avail <= 1 or used >= avail:
+        return active_peak
+    if one_core > 0.0 and active_peak > one_core:
+        alpha = math.log(active_peak / one_core) / math.log(avail)
+        return one_core * (used ** alpha)
+    return active_peak * (used / avail)
 
 
 @dataclass(frozen=True)
@@ -119,6 +166,7 @@ class DetectedSystem:
     active_cpu_cores: int        # Physical cores available to OS / VM / SLURM allocation
     peak_cpu_bw_gbs: float       # Effective DRAM bandwidth (allows CLI override)
     peak_cpu_fp64_gflops_override: float | None = None
+    peak_cpu_fp32_gflops_override: float | None = None
     peak_gpu_bw_gbs_override: float | None = None
     peak_gpu_fp32_gflops_override: float | None = None
 
@@ -128,34 +176,74 @@ class DetectedSystem:
             return self.peak_cpu_fp64_gflops_override / max(1, self.active_cpu_cores)
         return self.profile.cpu_per_core_fp64_gflops
 
+    @property
+    def effective_cpu_1core_fp32_gflops(self) -> float:
+        if self.peak_cpu_fp32_gflops_override is not None:
+            return self.peak_cpu_fp32_gflops_override / max(1, self.active_cpu_cores)
+        if self.peak_cpu_fp64_gflops_override is not None:
+            return 2.0 * self.effective_cpu_1core_fp64_gflops
+        return self.profile.cpu_per_core_fp32_gflops
+
     def effective_cpu_peak_fp64_gflops(self, solver_cores: int | None = None) -> float:
         """
         Return applicable FP64 compute ceiling (GFLOP/s) for a CPU solver using
         *solver_cores* cores (1 for serial solvers, ``n_cores`` for MPI/parallel),
         bounded by the active physical core allocation.
         """
-        if self.peak_cpu_fp64_gflops_override is not None:
-            return self.peak_cpu_fp64_gflops_override
         avail = max(1, self.active_cpu_cores)
         used = avail if solver_cores is None else max(1, min(int(solver_cores), avail))
 
+        if self.peak_cpu_fp64_gflops_override is not None:
+            if solver_cores is None or avail <= 1 or used >= avail:
+                return self.peak_cpu_fp64_gflops_override
+            return self.peak_cpu_fp64_gflops_override * (used / avail)
+
         if self.profile.cpu_probed_fp64_gflops > 0:
-            one_core = self.profile.cpu_per_core_fp64_gflops
-            if used == 1:
-                return one_core
-            if used >= avail:
-                return self.profile.cpu_probed_fp64_gflops
-            return min(self.profile.cpu_probed_fp64_gflops, used * one_core)
+            return _scale_core_peak(
+                self.profile.cpu_per_core_fp64_gflops,
+                self.profile.cpu_probed_fp64_gflops,
+                used,
+                avail,
+            )
 
         return used * self.profile.cpu_arch_per_core_fp64_gflops
 
     def effective_cpu_peak_fp32_gflops(self, solver_cores: int | None = None) -> float:
-        """FP32 SIMD compute ceiling (2x FP64 SIMD lanes per core)."""
-        return 2.0 * self.effective_cpu_peak_fp64_gflops(solver_cores=solver_cores)
+        """
+        Return applicable FP32 SIMD compute ceiling (GFLOP/s) for a CPU solver
+        using *solver_cores* cores, backed by empirical SGEMM probing when available.
+        """
+        avail = max(1, self.active_cpu_cores)
+        used = avail if solver_cores is None else max(1, min(int(solver_cores), avail))
+
+        if self.peak_cpu_fp32_gflops_override is not None:
+            if solver_cores is None or avail <= 1 or used >= avail:
+                return self.peak_cpu_fp32_gflops_override
+            return self.peak_cpu_fp32_gflops_override * (used / avail)
+
+        if self.peak_cpu_fp64_gflops_override is not None:
+            return 2.0 * self.effective_cpu_peak_fp64_gflops(solver_cores=solver_cores)
+
+        if self.profile.cpu_probed_fp32_gflops > 0:
+            return _scale_core_peak(
+                self.profile.cpu_per_core_fp32_gflops,
+                self.profile.cpu_probed_fp32_gflops,
+                used,
+                avail,
+            )
+
+        if self.profile.cpu_probed_fp64_gflops > 0:
+            return 2.0 * self.effective_cpu_peak_fp64_gflops(solver_cores=solver_cores)
+
+        return used * self.profile.cpu_arch_per_core_fp32_gflops
 
     @property
     def active_allocation_fp64_gflops(self) -> float:
         return self.effective_cpu_peak_fp64_gflops(solver_cores=self.active_cpu_cores)
+
+    @property
+    def active_allocation_fp32_gflops(self) -> float:
+        return self.effective_cpu_peak_fp32_gflops(solver_cores=self.active_cpu_cores)
 
     @property
     def effective_gpu_fp32_gflops(self) -> float:
@@ -513,25 +601,29 @@ def _detect_allocated_cores(
     return max(1, os_physical_cores)
 
 
-def _probe_cpu_1core_dgemm_gflops() -> float:
+def _probe_cpu_1core_gemm_gflops() -> tuple[float, float]:
     """
-    Measure single-core FP64 DGEMM throughput (GFLOP/s) in an isolated
-    single-threaded BLAS subprocess so thread-pool env vars take effect cleanly.
+    Measure single-core FP64 DGEMM and FP32 SGEMM throughput (GFLOP/s) in an
+    isolated single-threaded BLAS subprocess so thread-pool env vars take effect
+    cleanly. Returns ``(one_core_fp64_gflops, one_core_fp32_gflops)``.
     """
     snippet = (
         "import time, numpy as np; "
         "M = 512; "
-        "a = np.ones((M, M), dtype=np.float64) * 1.001; "
-        "b = np.ones((M, M), dtype=np.float64) * 0.999; "
-        "_ = a @ b; "
-        "best = 0.0; "
         "flops = 2.0 * M * M * M; "
-        "for _ in range(3): "
-        "    t0 = time.perf_counter(); "
+        "res = []; "
+        "for dt_np in (np.float64, np.float32): "
+        "    a = np.ones((M, M), dtype=dt_np) * dt_np(1.001); "
+        "    b = np.ones((M, M), dtype=dt_np) * dt_np(0.999); "
         "    _ = a @ b; "
-        "    dt = time.perf_counter() - t0; "
-        "    best = max(best, flops / max(dt, 1e-9) / 1e9); "
-        "print(f'{best:.6f}')"
+        "    best = 0.0; "
+        "    for _ in range(3): "
+        "        t0 = time.perf_counter(); "
+        "        _ = a @ b; "
+        "        dt = time.perf_counter() - t0; "
+        "        best = max(best, flops / max(dt, 1e-9) / 1e9); "
+        "    res.append(best); "
+        "print(f'{res[0]:.6f} {res[1]:.6f}')"
     )
     env = os.environ.copy()
     for var in (
@@ -549,29 +641,32 @@ def _probe_cpu_1core_dgemm_gflops() -> float:
             env=env,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=10,
             check=True,
         )
         lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
         if lines:
-            return max(0.0, float(lines[-1]))
+            parts = lines[-1].split()
+            if len(parts) >= 2:
+                return max(0.0, float(parts[0])), max(0.0, float(parts[1]))
     except Exception:
         pass
-    return 0.0
+    return 0.0, 0.0
 
 
 def probe_cpu_roofline(
     active_cores: int,
     total_ram_gb: float = 16.0,
-) -> tuple[float, float, float, str]:
+) -> tuple[float, float, float, float, float, str]:
     """
     Empirically probe CPU Roofline parameters before benchmarking:
       - Sustained DRAM bandwidth (GB/s) via single- and multi-threaded STREAM Copy
         over buffers sized to exceed L3 cache.
-      - Peak FP64 compute throughput (GFLOP/s) via BLAS DGEMM (active allocation
-        and 1-core).
+      - Peak FP64 DGEMM and FP32 SGEMM compute throughput (GFLOP/s) for both the
+        active core allocation and a single core.
 
-    Returns ``(dram_bw_gbs, active_fp64_gflops, one_core_fp64_gflops, method_desc)``.
+    Returns ``(dram_bw_gbs, active_fp64_gflops, one_core_fp64_gflops,
+    active_fp32_gflops, one_core_fp32_gflops, method_desc)``.
     """
     # 1. Empirical DRAM bandwidth probe (STREAM Copy: 2 * array_bytes transferred)
     ram_mb = max(512.0, total_ram_gb * 1024.0) if total_ram_gb > 0 else 4096.0
@@ -617,33 +712,57 @@ def probe_cpu_roofline(
 
     del src, dst
 
-    # 2. Empirical FP64 compute probe (BLAS DGEMM: 2 * M^3 FLOPs)
+    # 2. Empirical FP64 DGEMM & FP32 SGEMM compute probes (2 * M^3 FLOPs)
     m = 1024 if active_cores >= 4 else 768
-    a = np.ones((m, m), dtype=np.float64) * 1.001
-    b = np.ones((m, m), dtype=np.float64) * 0.999
     flops = 2.0 * m * m * m
-    _ = a @ b  # warmup
 
-    best_active_gflops = 0.0
+    a64 = np.ones((m, m), dtype=np.float64) * 1.001
+    b64 = np.ones((m, m), dtype=np.float64) * 0.999
+    _ = a64 @ b64  # warmup
+    best_active_fp64 = 0.0
     for _ in range(3):
         t0 = time.perf_counter()
-        _ = a @ b
+        _ = a64 @ b64
         dt = time.perf_counter() - t0
         if dt > 0:
-            best_active_gflops = max(best_active_gflops, (flops / dt) / 1e9)
-    del a, b
+            best_active_fp64 = max(best_active_fp64, (flops / dt) / 1e9)
+    del a64, b64
+
+    a32 = np.ones((m, m), dtype=np.float32) * np.float32(1.001)
+    b32 = np.ones((m, m), dtype=np.float32) * np.float32(0.999)
+    _ = a32 @ b32  # warmup
+    best_active_fp32 = 0.0
+    for _ in range(3):
+        t0 = time.perf_counter()
+        _ = a32 @ b32
+        dt = time.perf_counter() - t0
+        if dt > 0:
+            best_active_fp32 = max(best_active_fp32, (flops / dt) / 1e9)
+    del a32, b32
 
     if active_cores <= 1:
-        one_core_gflops = best_active_gflops
+        one_core_fp64 = best_active_fp64
+        one_core_fp32 = best_active_fp32
     else:
-        probed_1c = _probe_cpu_1core_dgemm_gflops()
-        if probed_1c > 0:
-            one_core_gflops = min(probed_1c, best_active_gflops)
+        probed_1c_fp64, probed_1c_fp32 = _probe_cpu_1core_gemm_gflops()
+        if probed_1c_fp64 > 0:
+            one_core_fp64 = min(probed_1c_fp64, best_active_fp64)
         else:
-            one_core_gflops = best_active_gflops / max(1, active_cores)
+            one_core_fp64 = best_active_fp64 / max(1, active_cores)
+        if probed_1c_fp32 > 0:
+            one_core_fp32 = min(probed_1c_fp32, best_active_fp32)
+        else:
+            one_core_fp32 = best_active_fp32 / max(1, active_cores)
 
-    method = f"DGEMM (M={m}) + {n_threads}T STREAM Copy ({int(arr_mb)} MB/buf)"
-    return float(best_bw_gbs), float(best_active_gflops), float(one_core_gflops), method
+    method = f"SGEMM/DGEMM (M={m}) + {n_threads}T STREAM Copy ({int(arr_mb)} MB/buf)"
+    return (
+        float(best_bw_gbs),
+        float(best_active_fp64),
+        float(one_core_fp64),
+        float(best_active_fp32),
+        float(one_core_fp32),
+        method,
+    )
 
 
 def _probe_gpu_roofline_pytorch(gpu_vram_gb: float) -> tuple[float, float, float, str] | None:
@@ -920,6 +1039,7 @@ def detect_system_profile(
     probe_gpu: bool = True,
     run_probe: bool = True,
     peak_cpu_fp64_gflops_override: float | None = None,
+    peak_cpu_fp32_gflops_override: float | None = None,
     peak_cpu_bw_gbs_override: float | None = None,
     peak_gpu_fp32_gflops_override: float | None = None,
     peak_gpu_bw_gbs_override: float | None = None,
@@ -968,9 +1088,18 @@ def detect_system_profile(
     cpu_bw_gbs = 0.0
     cpu_active_fp64 = 0.0
     cpu_1core_fp64 = 0.0
+    cpu_active_fp32 = 0.0
+    cpu_1core_fp32 = 0.0
     cpu_method = "not probed"
     if run_probe and probe_cpu:
-        cpu_bw_gbs, cpu_active_fp64, cpu_1core_fp64, cpu_method = probe_cpu_roofline(
+        (
+            cpu_bw_gbs,
+            cpu_active_fp64,
+            cpu_1core_fp64,
+            cpu_active_fp32,
+            cpu_1core_fp32,
+            cpu_method,
+        ) = probe_cpu_roofline(
             active_cores=active_cores,
             total_ram_gb=ram_gb,
         )
@@ -1010,6 +1139,8 @@ def detect_system_profile(
         cpu_mem_bw_gbs=cpu_bw_gbs,
         cpu_probed_fp64_gflops=cpu_active_fp64,
         cpu_probed_1core_fp64_gflops=cpu_1core_fp64,
+        cpu_probed_fp32_gflops=cpu_active_fp32,
+        cpu_probed_1core_fp32_gflops=cpu_1core_fp32,
         cpu_probe_method=cpu_method,
         gpu_model=gpu_model,
         gpu_count=eff_gpu_count,
@@ -1035,6 +1166,7 @@ def detect_system_profile(
         active_cpu_cores=active_cores,
         peak_cpu_bw_gbs=eff_cpu_bw,
         peak_cpu_fp64_gflops_override=peak_cpu_fp64_gflops_override,
+        peak_cpu_fp32_gflops_override=peak_cpu_fp32_gflops_override,
         peak_gpu_bw_gbs_override=peak_gpu_bw_gbs_override,
         peak_gpu_fp32_gflops_override=peak_gpu_fp32_gflops_override,
     )
@@ -1282,18 +1414,26 @@ def print_detected_system_banner(detected: DetectedSystem, n_cores: int | None =
         f" CPU Cores (Active / Host) : {detected.active_cpu_cores} allocated / "
         f"{p.cpu_cores} physical cores ({p.cpu_sockets} socket{'s' if p.cpu_sockets != 1 else ''})"
     )
-    one_core_gf = detected.effective_cpu_1core_fp64_gflops
-    active_gf = detected.active_allocation_fp64_gflops
-    cpu_src = "probed" if p.cpu_probed_fp64_gflops > 0 else "estimated"
+    one_core_fp32 = detected.effective_cpu_1core_fp32_gflops
+    active_fp32 = detected.active_allocation_fp32_gflops
+    one_core_fp64 = detected.effective_cpu_1core_fp64_gflops
+    active_fp64 = detected.active_allocation_fp64_gflops
+    cpu_fp32_src = "probed" if p.cpu_probed_fp32_gflops > 0 else "estimated"
+    cpu_fp64_src = "probed" if p.cpu_probed_fp64_gflops > 0 else "estimated"
     print(
-        f" CPU FP64 Peak ({cpu_src:<9}) : {one_core_gf:.1f} GFLOP/s (1-core) | "
-        f"{active_gf:.1f} GFLOP/s ({detected.active_cpu_cores}C active)"
+        f" CPU FP32 Peak ({cpu_fp32_src:<9}) : {one_core_fp32:.1f} GFLOP/s (1-core) | "
+        f"{active_fp32:.1f} GFLOP/s ({detected.active_cpu_cores}C active)"
+    )
+    print(
+        f" CPU FP64 Peak ({cpu_fp64_src:<9}) : {one_core_fp64:.1f} GFLOP/s (1-core) | "
+        f"{active_fp64:.1f} GFLOP/s ({detected.active_cpu_cores}C active)"
     )
     if detected.peak_cpu_bw_gbs > 0:
-        ridge = active_gf / detected.peak_cpu_bw_gbs
+        ridge_fp32 = active_fp32 / detected.peak_cpu_bw_gbs
+        ridge_fp64 = active_fp64 / detected.peak_cpu_bw_gbs
         print(
             f" CPU DRAM Bandwidth        : {detected.peak_cpu_bw_gbs:.1f} GB/s ({p.memory_type})  "
-            f"→ Ridge = {ridge:.2f} FLOP/B"
+            f"→ FP32 Ridge = {ridge_fp32:.2f} FLOP/B (FP64: {ridge_fp64:.2f})"
         )
     else:
         print(f" CPU DRAM Bandwidth        : not probed ({p.memory_type})")
@@ -1362,6 +1502,261 @@ def print_roofline_summary(
     print("=" * 124 + "\n")
 
 
+_MULTI_CORE_ROOF_COLORS = [
+    "#1f77b4",
+    "#e67e22",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#17becf",
+    "#8c564b",
+    "#e377c2",
+]
+
+
+def _build_roofline_ceilings(
+    results_by_proc: dict[str, list[dict]],
+    detected: DetectedSystem,
+    palette: dict[str, tuple[str, str]],
+    *,
+    gpu_panel: bool,
+    per_core_lines: bool,
+    precision: str = "FP32",
+) -> tuple[float, str, list[tuple[str, float, str, float, str, str]], str]:
+    """
+    Build Roofline bandwidth and compute ceilings tailored to *results_by_proc*.
+
+    Returns ``(bw_gbs, bw_label, ceilings, precision_tag)`` where each entry in
+    ``ceilings`` is ``(legend_label, peak_gflops, linestyle, linewidth, color, short_tag)``.
+    When *per_core_lines* is True (e.g. ``--plot-mpi``), one ceiling entry is emitted
+    per distinct core count present in *results_by_proc* so every core count gets its
+    own horizontal peak line and vertical bandwidth-intersection (ridge) line.
+    """
+    p = detected.profile
+    prec = precision.upper()
+    use_fp32 = prec == "FP32"
+
+    if gpu_panel:
+        bw = detected.effective_gpu_bw_gbs
+        gpu_name = p.gpu_model or "CUDA GPU"
+        peak = detected.effective_gpu_fp32_gflops if use_fp32 else detected.effective_gpu_fp64_gflops
+        ceilings: list[tuple[str, float, str, float, str, str]] = []
+        if peak > 0:
+            ridge_str = f", I*={peak / bw:.2f} FLOP/B" if bw > 0 else ""
+            ceilings.append(
+                (
+                    f"{gpu_name} {prec} Peak ({peak:.0f} GF/s{ridge_str})",
+                    peak,
+                    "-",
+                    2.5,
+                    "#c0392b",
+                    f"GPU {prec}",
+                )
+            )
+        bw_label = f"GPU VRAM Bandwidth ({bw:.0f} GB/s, probed)"
+        return bw, bw_label, ceilings, prec
+
+    bw = detected.peak_cpu_bw_gbs
+    bw_label = (
+        f"DRAM Bandwidth ({bw:.1f} GB/s, probed)"
+        if p.cpu_mem_bw_gbs > 0
+        else f"DRAM Bandwidth ({bw:.1f} GB/s)"
+    )
+    active_c = detected.active_cpu_cores
+    probed = (p.cpu_probed_fp32_gflops > 0) if use_fp32 else (p.cpu_probed_fp64_gflops > 0)
+    tag_kind = "Probed" if (probed or p.cpu_probed_fp64_gflops > 0) else "Est."
+
+    if per_core_lines:
+        core_counts = sorted({
+            int(r.get("mpi_ranks", 1))
+            for rows in results_by_proc.values()
+            for r in rows
+            if int(r.get("mpi_ranks", 1)) >= 1
+        })
+        if not core_counts:
+            core_counts = [max(1, active_c)]
+
+        series_by_cores: dict[int, list[str]] = {}
+        for proc_label, rows in results_by_proc.items():
+            if not rows:
+                continue
+            c_val = int(rows[0].get("mpi_ranks", 1))
+            series_by_cores.setdefault(c_val, []).append(proc_label)
+
+        ceilings = []
+        for idx, c in enumerate(core_counts):
+            peak_c = (
+                detected.effective_cpu_peak_fp32_gflops(solver_cores=c)
+                if use_fp32
+                else detected.effective_cpu_peak_fp64_gflops(solver_cores=c)
+            )
+            matching_series = series_by_cores.get(c, [])
+            if len(matching_series) == 1 and matching_series[0] in palette:
+                rc = palette[matching_series[0]][0]
+            else:
+                rc = _MULTI_CORE_ROOF_COLORS[idx % len(_MULTI_CORE_ROOF_COLORS)]
+            ridge_str = f", I*={peak_c / bw:.2f} FLOP/B" if bw > 0 else ""
+            core_note = f"{c}C" if c <= active_c else f"{c}C (max {active_c}C)"
+            ceilings.append(
+                (
+                    f"{core_note} {prec} Peak ({peak_c:.1f} GF/s{ridge_str})",
+                    peak_c,
+                    "-",
+                    2.2,
+                    rc,
+                    f"{c}C",
+                )
+            )
+        return bw, bw_label, ceilings, prec
+
+    one_core = (
+        detected.effective_cpu_1core_fp32_gflops
+        if use_fp32
+        else detected.effective_cpu_1core_fp64_gflops
+    )
+    active_peak = (
+        detected.active_allocation_fp32_gflops
+        if use_fp32
+        else detected.active_allocation_fp64_gflops
+    )
+    r1_str = f", I*={one_core / bw:.2f} FLOP/B" if bw > 0 else ""
+    ceilings = [
+        (
+            f"1-Core {prec} {tag_kind} Peak ({one_core:.1f} GF/s{r1_str})",
+            one_core,
+            "-.",
+            2.0,
+            "#2980b9",
+            f"1C {prec}",
+        ),
+    ]
+    if active_c > 1 and active_peak > one_core * 1.02:
+        ra_str = f", I*={active_peak / bw:.2f} FLOP/B" if bw > 0 else ""
+        ceilings.append(
+            (
+                f"All-Core ({active_c}C) {prec} {tag_kind} Peak ({active_peak:.1f} GF/s{ra_str})",
+                active_peak,
+                "-",
+                2.5,
+                "#c0392b",
+                f"{active_c}C {prec}",
+            )
+        )
+    return bw, bw_label, ceilings, prec
+
+
+def _draw_roofline_ceilings_and_ridges(
+    ax,
+    *,
+    bw: float,
+    bw_label: str,
+    ceilings: list[tuple[str, float, str, float, str, str]],
+    oi_min: float,
+    oi_max: float,
+    y_min: float,
+    y_max: float,
+    is_log: bool,
+    fontsize_tag: float = 8.5,
+) -> tuple[float, float]:
+    """
+    Draw the diagonal bandwidth ramp together with each ceiling's horizontal
+    compute peak line, vertical bandwidth-intersection (ridge) line, and diamond
+    intersection marker. Returns ``(min_ridge, max_ridge)``.
+    """
+    max_peak = max([c[1] for c in ceilings] or [100.0])
+    ridges: list[float] = []
+
+    if bw > 0:
+        max_ridge_all = max_peak / bw
+        x_end = min(oi_max, max_ridge_all * 1.08)
+        if is_log:
+            x_ramp = np.logspace(np.log10(oi_min), np.log10(max(x_end, oi_min * 1.05)), 200)
+        else:
+            x_ramp = np.linspace(oi_min, max(x_end, oi_min + 1e-6), 200)
+        ax.plot(x_ramp, bw * x_ramp, color="#2c3e50", lw=2.6, label=bw_label, zorder=3)
+
+    for label, peak_val, ls, lw, rc, short_tag in ceilings:
+        if bw > 0:
+            ridge_x = peak_val / bw
+            ridges.append(ridge_x)
+
+            # Horizontal peak compute line: light dashed guide left of ridge + bold solid roof right of ridge
+            if ridge_x > oi_min:
+                ax.plot(
+                    [oi_min, min(ridge_x, oi_max)],
+                    [peak_val, peak_val],
+                    linestyle="--",
+                    color=rc,
+                    lw=max(1.0, lw * 0.52),
+                    alpha=0.45,
+                    zorder=2,
+                )
+            if ridge_x < oi_max:
+                ax.plot(
+                    [max(ridge_x, oi_min), oi_max],
+                    [peak_val, peak_val],
+                    linestyle=ls,
+                    color=rc,
+                    lw=lw,
+                    label=label,
+                    zorder=3,
+                )
+            else:
+                ax.plot(
+                    [oi_min, oi_max],
+                    [peak_val, peak_val],
+                    linestyle=ls,
+                    color=rc,
+                    lw=lw,
+                    label=label,
+                    zorder=3,
+                )
+
+            # Vertical intersection (ridge) line + diamond marker at (ridge_x, peak_val)
+            if oi_min < ridge_x < oi_max:
+                ax.plot(
+                    [ridge_x, ridge_x],
+                    [y_min, peak_val],
+                    linestyle=":",
+                    color=rc,
+                    lw=1.6,
+                    alpha=0.82,
+                    zorder=3,
+                )
+                ax.scatter(
+                    [ridge_x],
+                    [peak_val],
+                    marker="D",
+                    s=52,
+                    color=rc,
+                    edgecolors="white",
+                    linewidths=0.7,
+                    zorder=6,
+                )
+        else:
+            ax.axhline(peak_val, linestyle=ls, color=rc, lw=lw, label=label, zorder=3)
+
+        if short_tag and y_min <= peak_val <= y_max:
+            x_tag = oi_max * (0.94 if is_log else 0.99)
+            ax.annotate(
+                short_tag,
+                (x_tag, peak_val),
+                textcoords="offset points",
+                xytext=(0, 3),
+                ha="right",
+                va="bottom",
+                fontsize=fontsize_tag,
+                fontweight="bold",
+                color=rc,
+                alpha=0.92,
+                zorder=6,
+            )
+
+    min_ridge = min(ridges) if ridges else 0.0
+    max_ridge = max(ridges) if ridges else 0.0
+    return min_ridge, max_ridge
+
+
 def _draw_single_roofline_panel(
     ax_roof,
     ax_eff,
@@ -1371,6 +1766,7 @@ def _draw_single_roofline_panel(
     *,
     gpu_panel: bool,
     n_cores: int | None,
+    precision: str = "FP32",
 ) -> None:
     """Render one Roofline log-log panel + companion GFLOP/s vs N scaling panel."""
     p = detected.profile
@@ -1386,88 +1782,59 @@ def _draw_single_roofline_panel(
         for r in rows
     ]
 
-    if gpu_panel:
-        bw = detected.effective_gpu_bw_gbs
-        gpu_name = p.gpu_model or "CUDA GPU"
-        ceilings: list[tuple[str, float, str, float]] = []
-        if detected.effective_gpu_fp32_gflops > 0:
-            ceilings.append(
-                (f"{gpu_name} FP32 Probed Peak ({detected.effective_gpu_fp32_gflops:.0f} GFLOP/s)",
-                 detected.effective_gpu_fp32_gflops, "-", 2.3)
-            )
-        if detected.effective_gpu_fp64_gflops > 0:
-            ceilings.append(
-                (f"{gpu_name} FP64 Probed Peak ({detected.effective_gpu_fp64_gflops:.0f} GFLOP/s)",
-                 detected.effective_gpu_fp64_gflops, "--", 1.5)
-            )
-        bw_label = f"GPU VRAM Bandwidth ({bw:.0f} GB/s, probed)"
-        panel_tag = gpu_name
-    else:
-        bw = detected.peak_cpu_bw_gbs
-        one_core = detected.effective_cpu_1core_fp64_gflops
-        active_c = detected.active_cpu_cores
-        active_peak = detected.active_allocation_fp64_gflops
-        tag_kind = "Probed" if p.cpu_probed_fp64_gflops > 0 else "Est."
+    distinct_ranks = {
+        int(r.get("mpi_ranks", 1))
+        for rows in subset_results.values()
+        for r in rows
+    }
+    has_mpi = any(
+        str(r.get("processor", "")).startswith("cpu-mpi-")
+        for rows in subset_results.values()
+        for r in rows
+    )
+    per_core_lines = (not gpu_panel) and (len(distinct_ranks) > 1 or has_mpi)
 
-        has_cpu_fp32 = any(
-            r.get("precision") == "FP32" for rows in subset_results.values() for r in rows
-        )
-        ceilings = [
-            (f"1-Core FP64 {tag_kind} ({one_core:.1f} GFLOP/s)", one_core, "-.", 1.6),
-        ]
-        if active_c > 1 and active_peak > one_core * 1.02:
-            ceilings.append(
-                (f"Active {active_c}C FP64 {tag_kind} ({active_peak:.1f} GFLOP/s)", active_peak, "-", 2.3)
-            )
-        if has_cpu_fp32:
-            fp32_peak = 2.0 * active_peak
-            ceilings.append(
-                (f"Active {active_c}C FP32 {tag_kind} ({fp32_peak:.1f} GFLOP/s)", fp32_peak, "--", 2.0)
-            )
-        arch_peak = active_c * p.cpu_arch_per_core_fp64_gflops
-        if p.cpu_probed_fp64_gflops > 0 and arch_peak > active_peak * 1.15:
-            ceilings.append(
-                (f"Active {active_c}C Arch. Theoretical ({arch_peak:.1f} GFLOP/s)", arch_peak, ":", 1.3)
-            )
-        bw_label = f"DRAM Bandwidth ({bw:.1f} GB/s, probed)" if p.cpu_mem_bw_gbs > 0 else f"DRAM Bandwidth ({bw:.1f} GB/s)"
-        panel_tag = f"{p.cpu_model} ({p.isa})"
+    bw, bw_label, ceilings, prec_tag = _build_roofline_ceilings(
+        subset_results,
+        detected,
+        palette,
+        gpu_panel=gpu_panel,
+        per_core_lines=per_core_lines,
+        precision=precision,
+    )
+    panel_tag = (p.gpu_model or "CUDA GPU") if gpu_panel else f"{p.cpu_model} ({p.isa})"
 
     max_peak = max([c[1] for c in ceilings] or [100.0])
-    primary_peak = ceilings[1][1] if (not gpu_panel and len(ceilings) > 1) else (ceilings[0][1] if ceilings else 100.0)
-    primary_ridge = (primary_peak / bw) if bw > 0 else 1.0
+    min_peak = min([c[1] for c in ceilings] or [max_peak])
+    max_ridge_est = (max_peak / bw) if bw > 0 else 1.0
+    min_ridge_est = (min_peak / bw) if bw > 0 else 1.0
 
-    oi_min = min(min(all_oi) * 0.45, 0.04)
-    oi_max = max(max(all_oi) * 2.5, primary_ridge * 4.0, 64.0)
-    x_grid = np.logspace(np.log10(oi_min), np.log10(oi_max), 400)
+    oi_min = min(
+        min(all_oi) * 0.45,
+        (min_ridge_est * 0.45) if (bw > 0 and min_ridge_est > 0) else 0.04,
+        0.04,
+    )
+    oi_max = max(max(all_oi) * 2.5, max_ridge_est * 3.5, 64.0)
+    y_min = min(min(all_gf) * 0.30, 1e-2)
+    y_max = max(max_peak * 6.0, max(all_gf) * 2.5)
 
-    if bw > 0:
-        max_ridge = max_peak / bw
-        x_ramp = x_grid[x_grid <= max_ridge * 1.15]
-        ax_roof.plot(
-            x_ramp,
-            bw * x_ramp,
-            color="#2c3e50",
-            lw=2.4,
-            label=bw_label,
-            zorder=3,
-        )
+    min_ridge, max_ridge = _draw_roofline_ceilings_and_ridges(
+        ax_roof,
+        bw=bw,
+        bw_label=bw_label,
+        ceilings=ceilings,
+        oi_min=oi_min,
+        oi_max=oi_max,
+        y_min=y_min,
+        y_max=y_max,
+        is_log=True,
+        fontsize_tag=7.5,
+    )
 
-    roof_colors = ["#7f8c8d", "#c0392b", "#2c3e50", "#8e44ad"]
-    for idx, (label, peak_val, ls, lw) in enumerate(ceilings):
-        rc = roof_colors[idx % len(roof_colors)]
-        if bw > 0:
-            envelope = np.minimum(peak_val, bw * x_grid)
-            ax_roof.plot(x_grid, envelope, linestyle=ls, color=rc, lw=lw, label=label, zorder=3)
-            ridge_x = peak_val / bw
-            if oi_min < ridge_x < oi_max:
-                ax_roof.scatter([ridge_x], [peak_val], marker="D", s=38, color=rc, zorder=5)
-        else:
-            ax_roof.axhline(peak_val, linestyle=ls, color=rc, lw=lw, label=label, zorder=3)
-
-    if bw > 0 and oi_min < primary_ridge < oi_max:
-        ax_roof.axvline(primary_ridge, color="#c0392b", linestyle=":", lw=1.2, alpha=0.6)
-        ax_roof.axvspan(oi_min, primary_ridge, color="#3498db", alpha=0.05)
-        ax_roof.axvspan(primary_ridge, oi_max, color="#e67e22", alpha=0.05)
+    if bw > 0 and oi_min < min_ridge:
+        ax_roof.axvspan(oi_min, min(min_ridge, oi_max), color="#3498db", alpha=0.05)
+    if bw > 0 and max_ridge < oi_max:
+        ax_roof.axvspan(max(max_ridge, oi_min), oi_max, color="#e67e22", alpha=0.05)
 
     for proc, rows in subset_results.items():
         color, marker = palette.get(proc, ("#34495e", "o"))
@@ -1510,19 +1877,16 @@ def _draw_single_roofline_panel(
                 label=f"{proc} ({pcts[-1]:.1f}% of roof @ N={ns[-1]})",
             )
 
-    y_min = min(min(all_gf) * 0.30, 1e-2)
-    y_max = max(max_peak * 6.0, max(all_gf) * 2.5)
-
     ax_roof.set_xscale("log")
     ax_roof.set_yscale("log")
     ax_roof.set_xlim(oi_min, oi_max)
     ax_roof.set_ylim(y_min, y_max)
-    ax_roof.set_title(f"Roofline Model — {panel_tag}", fontsize=12, fontweight="bold")
+    ax_roof.set_title(f"Roofline Model ({prec_tag}) — {panel_tag}", fontsize=12, fontweight="bold")
     ax_roof.set_xlabel("Operational Intensity I (FLOP / Byte) [log]", fontsize=11)
-    ax_roof.set_ylabel("Attained Performance (GFLOP / s) [log]", fontsize=11)
-    if bw > 0 and oi_min < primary_ridge < oi_max:
+    ax_roof.set_ylabel(f"Attained Performance ({prec_tag} GFLOP / s) [log]", fontsize=11)
+    if bw > 0 and oi_min < min_ridge < oi_max:
         ax_roof.text(
-            math.sqrt(oi_min * primary_ridge),
+            math.sqrt(oi_min * min_ridge),
             y_min * 1.4,
             "Memory-Bound",
             ha="center",
@@ -1532,8 +1896,9 @@ def _draw_single_roofline_panel(
             color="#2471a3",
             alpha=0.85,
         )
+    if bw > 0 and oi_min < max_ridge < oi_max:
         ax_roof.text(
-            math.sqrt(primary_ridge * oi_max),
+            math.sqrt(max_ridge * oi_max),
             y_min * 1.4,
             "Compute-Bound",
             ha="center",
@@ -1543,14 +1908,14 @@ def _draw_single_roofline_panel(
             color="#ba4a00",
             alpha=0.85,
         )
-    ax_roof.legend(loc="upper left", fontsize=7.3, framealpha=0.92)
+    ax_roof.legend(loc="upper left", fontsize=7.0, framealpha=0.92)
     ax_roof.grid(True, which="both", linestyle="--", alpha=0.55)
 
     if ax_eff is not None:
         ax_eff.set_yscale("log")
-        ax_eff.set_title(f"Attained Throughput vs. N — {panel_tag}", fontsize=12, fontweight="bold")
+        ax_eff.set_title(f"Attained Throughput ({prec_tag}) vs. N — {panel_tag}", fontsize=12, fontweight="bold")
         ax_eff.set_xlabel("Number of Bodies (N)", fontsize=11)
-        ax_eff.set_ylabel("Attained Performance (GFLOP / s) [log]", fontsize=11)
+        ax_eff.set_ylabel(f"Attained Performance ({prec_tag} GFLOP / s) [log]", fontsize=11)
         ax_eff.legend(loc="best", fontsize=8.0, framealpha=0.92)
         ax_eff.grid(True, which="both", linestyle="--", alpha=0.55)
 
@@ -1596,18 +1961,19 @@ def plot_roofline_results(
     elif cpu_subset and not gpu_subset:
         spec_line = (
             f"CPU: {p.cpu_model} ({detected.active_cpu_cores}/{p.cpu_cores}C, {p.isa}) — "
-            f"Probed FP64 {detected.active_allocation_fp64_gflops:.1f} GFLOP/s, "
-            f"DRAM BW {detected.peak_cpu_bw_gbs:.1f} GB/s  |  T = {n_timesteps}, dt = {dt}"
+            f"Probed FP32 {detected.active_allocation_fp32_gflops:.1f} GFLOP/s, "
+            f"DRAM BW {detected.peak_cpu_bw_gbs:.1f} GB/s  |  Precision: FP32  |  T = {n_timesteps}, dt = {dt}"
         )
-        headline = f"Roofline Performance Analysis — {p.cpu_model}"
+        headline = f"Roofline Performance Analysis (FP32) — {p.cpu_model}"
     else:
         spec_line = (
             f"CPU: {p.cpu_model} ({detected.active_cpu_cores}/{p.cpu_cores}C, "
+            f"FP32 {detected.active_allocation_fp32_gflops:.1f} GF/s, "
             f"DRAM {detected.peak_cpu_bw_gbs:.1f} GB/s)  |  "
-            f"GPU: {p.gpu_model or 'CUDA'} ({detected.effective_gpu_fp32_gflops:.0f} GF/s, "
+            f"GPU: {p.gpu_model or 'CUDA'} (FP32 {detected.effective_gpu_fp32_gflops:.0f} GF/s, "
             f"VRAM {detected.effective_gpu_bw_gbs:.0f} GB/s)  |  T = {n_timesteps}, dt = {dt}"
         )
-        headline = f"Roofline Performance Analysis — {p.display_name}"
+        headline = f"Roofline Performance Analysis (FP32) — {p.display_name}"
 
     fig.suptitle(
         f"{headline}\n{spec_line}",
@@ -1653,12 +2019,19 @@ def plot_roofline_slides(
     n_timesteps: int,
     dt: float,
     n_cores: int | None = None,
+    precision: str = "FP32",
     figsize: tuple[float, float] = SLIDE_FIGSIZE,
 ) -> list[str]:
     """
     Save standalone 16:9 PowerPoint-slide Roofline and Attained-GFLOP/s plots
     (no subplots), each in both ``lin_lin`` and ``log_log`` versions, into
     *output_dir*.
+
+    Uses FP32 compute ceilings by default (representing FP32 simulations).
+    When ``prefix == "mpi"`` (or multiple core counts are present), draws a
+    dedicated horizontal peak compute line, vertical bandwidth-intersection
+    (ridge) line, and intersection diamond marker for every core count on the
+    same single Roofline plot.
     """
     if not results_by_proc:
         return []
@@ -1670,7 +2043,6 @@ def plot_roofline_slides(
         else "default"
     )
 
-    p = detected.profile
     saved_paths: list[str] = []
 
     all_oi = [
@@ -1684,64 +2056,28 @@ def plot_roofline_slides(
         for r in rows
     ]
 
-    if gpu_panel:
-        bw = detected.effective_gpu_bw_gbs
-        gpu_name = p.gpu_model or "CUDA GPU"
-        ceilings: list[tuple[str, float, str, float]] = []
-        if detected.effective_gpu_fp32_gflops > 0:
-            ceilings.append(
-                (f"{gpu_name} FP32 Probed Peak ({detected.effective_gpu_fp32_gflops:.0f} GFLOP/s)",
-                 detected.effective_gpu_fp32_gflops, "-", 2.5)
-            )
-        if detected.effective_gpu_fp64_gflops > 0:
-            ceilings.append(
-                (f"{gpu_name} FP64 Probed Peak ({detected.effective_gpu_fp64_gflops:.0f} GFLOP/s)",
-                 detected.effective_gpu_fp64_gflops, "--", 1.8)
-            )
-        bw_label = f"GPU VRAM Bandwidth ({bw:.0f} GB/s, probed)"
-        hw_tag = detected.hardware_label("gpu")
-    else:
-        bw = detected.peak_cpu_bw_gbs
-        one_core = detected.effective_cpu_1core_fp64_gflops
-        active_c = detected.active_cpu_cores
-        active_peak = detected.active_allocation_fp64_gflops
-        tag_kind = "Probed" if p.cpu_probed_fp64_gflops > 0 else "Est."
-        has_cpu_fp32 = any(
-            r.get("precision") == "FP32" for rows in results_by_proc.values() for r in rows
-        )
-        ceilings = [
-            (f"1-Core FP64 {tag_kind} ({one_core:.1f} GFLOP/s)", one_core, "-.", 1.8),
-        ]
-        if active_c > 1 and active_peak > one_core * 1.02:
-            ceilings.append(
-                (f"Active {active_c}C FP64 {tag_kind} ({active_peak:.1f} GFLOP/s)", active_peak, "-", 2.5)
-            )
-        if has_cpu_fp32:
-            fp32_peak = 2.0 * active_peak
-            ceilings.append(
-                (f"Active {active_c}C FP32 {tag_kind} ({fp32_peak:.1f} GFLOP/s)", fp32_peak, "--", 2.1)
-            )
-        arch_peak = active_c * p.cpu_arch_per_core_fp64_gflops
-        if p.cpu_probed_fp64_gflops > 0 and arch_peak > active_peak * 1.15:
-            ceilings.append(
-                (f"Active {active_c}C Arch. Theoretical ({arch_peak:.1f} GFLOP/s)", arch_peak, ":", 1.5)
-            )
-        bw_label = (
-            f"DRAM Bandwidth ({bw:.1f} GB/s, probed)"
-            if p.cpu_mem_bw_gbs > 0
-            else f"DRAM Bandwidth ({bw:.1f} GB/s)"
-        )
-        hw_tag = detected.hardware_label("cpu")
+    distinct_ranks = {
+        int(r.get("mpi_ranks", 1))
+        for rows in results_by_proc.values()
+        for r in rows
+    }
+    per_core_lines = (not gpu_panel) and (prefix == "mpi" or len(distinct_ranks) > 1)
+
+    bw, bw_label, ceilings, prec_tag = _build_roofline_ceilings(
+        results_by_proc,
+        detected,
+        palette,
+        gpu_panel=gpu_panel,
+        per_core_lines=per_core_lines,
+        precision=precision,
+    )
+    hw_tag = detected.hardware_label("gpu" if gpu_panel else ("mpi" if prefix == "mpi" else "cpu"))
 
     max_peak = max([c[1] for c in ceilings] or [100.0])
-    primary_peak = (
-        ceilings[1][1]
-        if (not gpu_panel and len(ceilings) > 1)
-        else (ceilings[0][1] if ceilings else 100.0)
-    )
-    primary_ridge = (primary_peak / bw) if bw > 0 else 1.0
-    roof_colors = ["#7f8c8d", "#c0392b", "#2c3e50", "#8e44ad"]
-    subtitle = f"{hw_tag}  |  T = {n_timesteps} steps, dt = {dt}"
+    min_peak = min([c[1] for c in ceilings] or [max_peak])
+    max_ridge_est = (max_peak / bw) if bw > 0 else 1.0
+    min_ridge_est = (min_peak / bw) if bw > 0 else 1.0
+    subtitle = f"{hw_tag}  |  Precision: {prec_tag}  |  T = {n_timesteps} steps, dt = {dt}"
 
     # 1 & 2. Standalone Roofline plots (lin-lin and log-log)
     for scale in ("lin_lin", "log_log"):
@@ -1749,38 +2085,37 @@ def plot_roofline_slides(
         fig, ax = plt.subplots(figsize=figsize)
 
         if is_log:
-            oi_min = min(min(all_oi) * 0.45, 0.04)
-            oi_max = max(max(all_oi) * 2.5, primary_ridge * 4.0, 64.0)
-            x_grid = np.logspace(np.log10(oi_min), np.log10(oi_max), 400)
+            oi_min = min(
+                min(all_oi) * 0.45,
+                (min_ridge_est * 0.45) if (bw > 0 and min_ridge_est > 0) else 0.04,
+                0.04,
+            )
+            oi_max = max(max(all_oi) * 2.5, max_ridge_est * 3.5, 64.0)
             y_min = min(min(all_gf) * 0.30, 1e-2)
-            y_max = max(max_peak * 4.0, max(all_gf) * 2.5)
+            y_max = max(max_peak * 6.0, max(all_gf) * 2.5)
         else:
             oi_min = 0.0
-            oi_max = max(max(all_oi) * 1.25, primary_ridge * 1.6 if bw > 0 else 10.0)
-            x_grid = np.linspace(0.0, oi_max, 400)
+            oi_max = max(max(all_oi) * 1.25, max_ridge_est * 1.45 if bw > 0 else 10.0)
             y_min = 0.0
-            y_max = max(max_peak * 1.15, max(all_gf) * 1.25)
+            y_max = max(max_peak * 1.18, max(all_gf) * 1.25)
 
-        if bw > 0:
-            max_ridge = max_peak / bw
-            x_ramp = x_grid[x_grid <= max_ridge * 1.15]
-            ax.plot(x_ramp, bw * x_ramp, color="#2c3e50", lw=2.6, label=bw_label, zorder=3)
+        min_ridge, max_ridge = _draw_roofline_ceilings_and_ridges(
+            ax,
+            bw=bw,
+            bw_label=bw_label,
+            ceilings=ceilings,
+            oi_min=oi_min,
+            oi_max=oi_max,
+            y_min=y_min,
+            y_max=y_max,
+            is_log=is_log,
+            fontsize_tag=9.0,
+        )
 
-        for idx, (label, peak_val, ls, lw) in enumerate(ceilings):
-            rc = roof_colors[idx % len(roof_colors)]
-            if bw > 0:
-                envelope = np.minimum(peak_val, bw * x_grid)
-                ax.plot(x_grid, envelope, linestyle=ls, color=rc, lw=lw, label=label, zorder=3)
-                ridge_x = peak_val / bw
-                if oi_min < ridge_x < oi_max:
-                    ax.scatter([ridge_x], [peak_val], marker="D", s=48, color=rc, zorder=5)
-            else:
-                ax.axhline(peak_val, linestyle=ls, color=rc, lw=lw, label=label, zorder=3)
-
-        if bw > 0 and oi_min < primary_ridge < oi_max:
-            ax.axvline(primary_ridge, color="#c0392b", linestyle=":", lw=1.4, alpha=0.65)
-            ax.axvspan(oi_min, primary_ridge, color="#3498db", alpha=0.05)
-            ax.axvspan(primary_ridge, oi_max, color="#e67e22", alpha=0.05)
+        if bw > 0 and oi_min < min_ridge:
+            ax.axvspan(oi_min, min(min_ridge, oi_max), color="#3498db", alpha=0.05)
+        if bw > 0 and max_ridge < oi_max:
+            ax.axvspan(max(max_ridge, oi_min), oi_max, color="#e67e22", alpha=0.05)
 
         for proc, rows in results_by_proc.items():
             color, marker = palette.get(proc, ("#34495e", "o"))
@@ -1818,7 +2153,7 @@ def plot_roofline_slides(
 
         scale_tag = "Log-Log" if is_log else "Linear"
         ax.set_title(
-            f"Roofline Model ({scale_tag})\n{subtitle}",
+            f"Roofline Model — {prec_tag} ({scale_tag})\n{subtitle}",
             fontsize=14,
             fontweight="bold",
             pad=12,
@@ -1828,27 +2163,35 @@ def plot_roofline_slides(
             fontsize=12.5,
         )
         ax.set_ylabel(
-            f"Attained Performance (GFLOP / s){' [log]' if is_log else ''}",
+            f"Attained Performance ({prec_tag} GFLOP / s){' [log]' if is_log else ''}",
             fontsize=12.5,
         )
         ax.tick_params(labelsize=11)
 
-        if bw > 0 and oi_min < primary_ridge < oi_max:
+        if bw > 0:
             y_txt = y_min * 1.45 if is_log else y_max * 0.03
-            x_mem = math.sqrt(oi_min * primary_ridge) if is_log else 0.5 * primary_ridge
-            x_cmp = math.sqrt(primary_ridge * oi_max) if is_log else 0.5 * (primary_ridge + oi_max)
-            ax.text(
-                x_mem, y_txt, "Memory-Bound",
-                ha="center", va="bottom", fontsize=10, fontweight="bold",
-                color="#2471a3", alpha=0.85,
-            )
-            ax.text(
-                x_cmp, y_txt, "Compute-Bound",
-                ha="center", va="bottom", fontsize=10, fontweight="bold",
-                color="#ba4a00", alpha=0.85,
-            )
+            if oi_min < min_ridge < oi_max:
+                x_mem = math.sqrt(oi_min * min_ridge) if is_log else 0.5 * min_ridge
+                ax.text(
+                    x_mem, y_txt, "Memory-Bound",
+                    ha="center", va="bottom", fontsize=10, fontweight="bold",
+                    color="#2471a3", alpha=0.85,
+                )
+            if oi_min < max_ridge < oi_max:
+                x_cmp = math.sqrt(max_ridge * oi_max) if is_log else 0.5 * (max_ridge + oi_max)
+                ax.text(
+                    x_cmp, y_txt, "Compute-Bound",
+                    ha="center", va="bottom", fontsize=10, fontweight="bold",
+                    color="#ba4a00", alpha=0.85,
+                )
 
-        ax.legend(loc="upper left", fontsize=9.5, framealpha=0.92)
+        n_legend_items = (1 if bw > 0 else 0) + len(ceilings) + len(results_by_proc)
+        ax.legend(
+            loc="upper left",
+            fontsize=8.5 if n_legend_items > 8 else 9.5,
+            ncol=2 if n_legend_items > 9 else 1,
+            framealpha=0.92,
+        )
         ax.grid(True, which="both" if is_log else "major", linestyle="--", alpha=0.55)
         fig.tight_layout()
 
@@ -1877,7 +2220,7 @@ def plot_roofline_slides(
                 color=color,
                 lw=2.4,
                 markersize=7.5,
-                label=f"{proc} ({pcts[-1]:.1f}% of roof @ N={int(ns[-1])})",
+                label=f"{proc} ({pcts[-1]:.1f}% of {prec_tag} roof @ N={int(ns[-1])})",
             )
 
         if is_log:
@@ -1886,14 +2229,14 @@ def plot_roofline_slides(
 
         scale_tag = "Log-Log" if is_log else "Linear"
         ax.set_title(
-            f"Attained Compute Throughput vs. Particle Count ({scale_tag})\n{subtitle}",
+            f"Attained {prec_tag} Compute Throughput vs. Particle Count ({scale_tag})\n{subtitle}",
             fontsize=14,
             fontweight="bold",
             pad=12,
         )
         ax.set_xlabel(f"Number of Bodies (N){' [log]' if is_log else ''}", fontsize=12.5)
         ax.set_ylabel(
-            f"Attained Performance (GFLOP / s){' [log]' if is_log else ''}",
+            f"Attained Performance ({prec_tag} GFLOP / s){' [log]' if is_log else ''}",
             fontsize=12.5,
         )
         ax.tick_params(labelsize=11)

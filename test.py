@@ -1675,6 +1675,12 @@ class TestRooflineModel(unittest.TestCase):
         self.assertLessEqual(
             det.effective_cpu_1core_fp64_gflops, det.active_allocation_fp64_gflops + 1e-6
         )
+        self.assertGreater(det.profile.cpu_probed_fp32_gflops, 0.0)
+        self.assertGreater(det.profile.cpu_probed_1core_fp32_gflops, 0.0)
+        self.assertGreater(det.active_allocation_fp32_gflops, 0.0)
+        self.assertLessEqual(
+            det.effective_cpu_1core_fp32_gflops, det.active_allocation_fp32_gflops + 1e-6
+        )
         self.assertNotEqual(det.profile.system_id, "generic-host")
 
         entry = {
@@ -1738,6 +1744,133 @@ class TestRooflineModel(unittest.TestCase):
             )
             self.assertTrue(os.path.isfile(out_png))
             self.assertGreater(os.path.getsize(out_png), 0)
+
+    def test_fp32_mpi_roofline_multiple_core_lines_and_ridges(self):
+        import matplotlib.pyplot as plt
+        from unittest import mock
+
+        # Synthetic 32-core host with distinct probed 1C and 32C FP32 peaks
+        profile = roofline.HardwareProfile(
+            system_id="amd-epyc-9654",
+            display_name="AMD EPYC 9654",
+            hostname="node01",
+            cpu_model="AMD EPYC 9654",
+            cpu_sockets=1,
+            cpu_cores=32,
+            base_clock_ghz=2.4,
+            boost_clock_ghz=3.7,
+            isa="AVX-512",
+            fp64_flops_per_cycle=32,
+            fp32_flops_per_cycle=64,
+            ram_gb=128.0,
+            memory_type="DRAM (empirically probed)",
+            cpu_mem_bw_gbs=200.0,
+            cpu_probed_fp64_gflops=1400.0,
+            cpu_probed_1core_fp64_gflops=60.0,
+            cpu_probed_fp32_gflops=2800.0,
+            cpu_probed_1core_fp32_gflops=120.0,
+            cpu_probe_method="SGEMM/DGEMM + STREAM Copy",
+        )
+        det = roofline.DetectedSystem(
+            profile=profile,
+            detection_reason="test",
+            active_cpu_cores=32,
+            peak_cpu_bw_gbs=200.0,
+        )
+
+        core_counts = [2, 4, 8, 16, 32]
+        peaks = [det.effective_cpu_peak_fp32_gflops(solver_cores=c) for c in core_counts]
+        # Strictly increasing across all core counts, matching exact 32C probed endpoint
+        for i in range(len(peaks) - 1):
+            self.assertLess(peaks[i], peaks[i + 1])
+        self.assertAlmostEqual(det.effective_cpu_peak_fp32_gflops(solver_cores=1), 120.0, places=5)
+        self.assertAlmostEqual(peaks[-1], 2800.0, places=5)
+
+        results_by_proc: dict[str, list[dict]] = {}
+        for c in core_counts:
+            label = bench.format_series_label("cpu-mpi-even-symmetric-fp32", c, multi_core=True)
+            rows = []
+            for n in (500, 1000):
+                row = {
+                    "processor": "cpu-mpi-even-symmetric-fp32",
+                    "n_bodies": n,
+                    "wall_mean_s": (1e-5 * n * n) / c,
+                    "mpi_ranks": c,
+                }
+                roofline.enrich_entry_with_roofline(row, det, n_timesteps=10, n_cores=c, mpi_ranks=c)
+                self.assertEqual(row["precision"], "FP32")
+                rows.append(row)
+            results_by_proc[label] = rows
+
+        palette = bench.build_series_palette(list(results_by_proc.keys()))
+
+        # Verify _build_roofline_ceilings emits one FP32 ceiling per core count, color-matched
+        bw, _bw_lbl, ceilings, prec_tag = roofline._build_roofline_ceilings(
+            results_by_proc, det, palette, gpu_panel=False, per_core_lines=True, precision="FP32"
+        )
+        self.assertEqual(prec_tag, "FP32")
+        self.assertAlmostEqual(bw, 200.0)
+        self.assertEqual(len(ceilings), len(core_counts))
+        for idx, c in enumerate(core_counts):
+            lbl, pk, _ls, _lw, col, short_tag = ceilings[idx]
+            self.assertIn(f"{c}C FP32 Peak", lbl)
+            self.assertIn("I*=", lbl)
+            self.assertNotIn("FP64", lbl)
+            self.assertAlmostEqual(pk, peaks[idx], places=5)
+            self.assertEqual(short_tag, f"{c}C")
+            series_key = bench.format_series_label("cpu-mpi-even-symmetric-fp32", c, multi_core=True)
+            self.assertEqual(col, palette[series_key][0])
+
+        # Verify actual plotted axes for both lin-lin and log-log MPI roofline slides
+        captured_axes: list[dict] = []
+        orig_savefig = plt.Figure.savefig
+
+        def spy_savefig(fig, fname, *args, **kwargs):
+            ax = fig.axes[0]
+            if "mpi_roofline_" in str(fname):
+                horiz_y = []
+                vert_x = []
+                for line in ax.get_lines():
+                    xd = line.get_xdata()
+                    yd = line.get_ydata()
+                    if len(xd) == 2:
+                        if abs(float(yd[0]) - float(yd[1])) < 1e-9 and abs(float(xd[0]) - float(xd[1])) > 1e-9:
+                            horiz_y.append(round(float(yd[0]), 3))
+                        elif abs(float(xd[0]) - float(xd[1])) < 1e-9 and abs(float(yd[0]) - float(yd[1])) > 1e-9:
+                            vert_x.append(round(float(xd[0]), 3))
+                captured_axes.append(
+                    {
+                        "fname": str(fname),
+                        "title": ax.get_title(),
+                        "ylabel": ax.get_ylabel(),
+                        "horiz_y": set(horiz_y),
+                        "vert_x": set(vert_x),
+                    }
+                )
+            return orig_savefig(fig, fname, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(plt.Figure, "savefig", autospec=True, side_effect=spy_savefig):
+                saved = roofline.plot_roofline_slides(
+                    results_by_proc,
+                    det,
+                    palette,
+                    tmp,
+                    prefix="mpi",
+                    gpu_panel=False,
+                    n_timesteps=10,
+                    dt=0.05,
+                    n_cores=32,
+                )
+            self.assertEqual(len(saved), 4)
+            self.assertEqual(len(captured_axes), 2)  # lin_lin and log_log
+            expected_peaks = {round(pk, 3) for pk in peaks}
+            expected_ridges = {round(pk / bw, 3) for pk in peaks}
+            for info in captured_axes:
+                self.assertIn("FP32", info["title"])
+                self.assertIn("FP32", info["ylabel"])
+                self.assertTrue(expected_peaks.issubset(info["horiz_y"]), msg=str(info))
+                self.assertTrue(expected_ridges.issubset(info["vert_x"]), msg=str(info))
 
 
 if __name__ == "__main__":
