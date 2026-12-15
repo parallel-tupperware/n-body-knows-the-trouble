@@ -45,9 +45,12 @@ from models.generic_model import DEFAULT_MG, DEFAULT_R0, DEFAULT_SIDE_LEN
 from models.cpu_mpi_base import DEFAULT_HILBERT_ORDER, DEFAULT_HILBERT_REBALANCE_EVERY
 from roofline import (
     DetectedSystem,
+    SLIDE_DPI,
+    SLIDE_FIGSIZE,
     detect_system_profile,
     enrich_entry_with_roofline,
     plot_roofline_results,
+    plot_roofline_slides,
     print_detected_system_banner,
     print_roofline_summary,
 )
@@ -79,12 +82,17 @@ GPU_PROCESSORS = [
 PALETTE: dict[str, tuple[str, str]] = {
     "cpu-serial": ("#e74c3c", "o"),
     "cpu-serial-barnes-hutt": ("#2980b9", "s"),
+    "cpu-serial-barnes-hutt-fp32": ("#5dade2", "s"),
     "cpu-serial-fmm": ("#27ae60", "^"),
+    "cpu-serial-fmm-fp32": ("#58d68d", "^"),
     "cpu-numba-upper-triangle": ("#16a085", "P"),
     "cpu-numba-barnes-hutt": ("#3498db", "p"),
+    "cpu-numba-barnes-hutt-fp32": ("#85c1e9", "p"),
     "cpu-numba-fmm": ("#2ecc71", "<"),
+    "cpu-numba-fmm-fp32": ("#82e0aa", "<"),
     "cpu-mpi-even-full": ("#1f77b4", "o"),
     "cpu-mpi-even-symmetric": ("#17becf", "s"),
+    "cpu-mpi-even-symmetric-fp32": ("#48c9b0", "D"),
     "cpu-mpi-hilbert-full": ("#9467bd", "^"),
     "cpu-mpi-hilbert-symmetric": ("#e377c2", "v"),
     "cpu-mpi-numba-symmetric": ("#d35400", "D"),
@@ -160,6 +168,11 @@ def is_gpu_processor(processor: str) -> bool:
 def is_mpi_processor(processor: str) -> bool:
     """Return True if *processor* is an mpi4py distributed CPU solver."""
     return processor.startswith("cpu-mpi-")
+
+
+def is_serial_cpu_processor(processor: str) -> bool:
+    """Return True if *processor* is a non-MPI, non-GPU CPU solver."""
+    return (not is_gpu_processor(processor)) and (not is_mpi_processor(processor))
 
 
 def _mpi_env_rank_size() -> tuple[int, int] | None:
@@ -361,10 +374,46 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Number of warmup runs per N value before recording times (default: {DEFAULT_WARMUP}).",
     )
     parser.add_argument(
+        "--plot-serial",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help=(
+            "Output directory for standalone 16:9 PowerPoint-slide plots "
+            "(lin-lin & log-log, no subplots) of serial CPU solvers."
+        ),
+    )
+    parser.add_argument(
+        "--plot-mpi",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help=(
+            "Output directory for standalone 16:9 PowerPoint-slide plots "
+            "(lin-lin & log-log, no subplots) of MPI CPU solvers."
+        ),
+    )
+    parser.add_argument(
+        "--plot-gpu",
+        "--plot-pgu",
+        dest="plot_gpu",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help=(
+            "Output directory for standalone 16:9 PowerPoint-slide plots "
+            "(lin-lin & log-log, no subplots) of GPU solvers."
+        ),
+    )
+    parser.add_argument(
         "--output-plot",
         type=str,
-        default="benchmarks/complexity_scaling.png",
-        help="Path for the combined benchmark plot (default: benchmarks/complexity_scaling.png).",
+        default=None,
+        help=(
+            "Legacy path for the combined 2x2 benchmark plot "
+            "(default when --plot-serial/--plot-mpi/--plot-gpu are omitted: "
+            "benchmarks/complexity_scaling.png)."
+        ),
     )
     parser.add_argument(
         "--output-gpu-plot",
@@ -603,12 +652,21 @@ def _print_processor_header(
         print(f" MPI ranks           : {mpi_ranks}")
     if processor in (
         "cpu-serial-barnes-hutt",
+        "cpu-serial-barnes-hutt-fp32",
         "cpu-serial-fmm",
+        "cpu-serial-fmm-fp32",
         "cpu-numba-barnes-hutt",
+        "cpu-numba-barnes-hutt-fp32",
         "cpu-numba-fmm",
+        "cpu-numba-fmm-fp32",
     ):
         print(f" Opening angle theta : {args.theta}")
-    if processor in ("cpu-serial-fmm", "cpu-numba-fmm"):
+    if processor in (
+        "cpu-serial-fmm",
+        "cpu-serial-fmm-fp32",
+        "cpu-numba-fmm",
+        "cpu-numba-fmm-fp32",
+    ):
         print(f" FMM expansion order : {args.fmm_order}")
     if processor in ("cpu-mpi-hilbert-full", "cpu-mpi-hilbert-symmetric"):
         print(
@@ -1324,6 +1382,385 @@ def plot_benchmark_results(
     print(f"Benchmark plot successfully saved → {output_path}")
 
 
+def _safe_log_yerr(y: np.ndarray, yerr: np.ndarray) -> np.ndarray:
+    """Clip lower error bars so ``y - yerr > 0`` on logarithmic axes."""
+    y_pos = np.maximum(y, 1e-9)
+    lower = np.minimum(yerr, y_pos * 0.95)
+    upper = yerr
+    return np.vstack([lower, upper])
+
+
+def plot_benchmark_slides(
+    results_by_proc: dict[str, list[dict]],
+    analyses_by_proc: dict[str, dict],
+    n_timesteps: int,
+    dt: float,
+    output_dir: str,
+    *,
+    prefix: str,
+    category_title: str,
+    gpu_mode: bool,
+    detected: DetectedSystem,
+    plot_scope: str,
+    palette: dict[str, tuple[str, str]],
+    n_cores: int | None = None,
+) -> list[str]:
+    """
+    Save every benchmark metric as its own standalone 16:9 PowerPoint-slide PNG
+    (no subplots), in both ``lin_lin`` and ``log_log`` versions, inside *output_dir*.
+    """
+    if not results_by_proc:
+        return []
+
+    os.makedirs(output_dir, exist_ok=True)
+    plt.style.use(
+        "seaborn-v0_8-darkgrid"
+        if "seaborn-v0_8-darkgrid" in plt.style.available
+        else "default"
+    )
+
+    saved_paths: list[str] = []
+    hw_tag = detected.hardware_label(scope=plot_scope)
+    subtitle = f"{hw_tag}  |  T = {n_timesteps} steps, dt = {dt}"
+
+    def _save_fig(fig, filename: str) -> None:
+        out_path = os.path.join(output_dir, filename)
+        fig.tight_layout()
+        fig.savefig(out_path, dpi=SLIDE_DPI)
+        plt.close(fig)
+        saved_paths.append(out_path)
+        print(f"Plot saved → {out_path}")
+
+    # 1. Wall Execution Time & Big-O Scaling (lin-lin & log-log)
+    for scale in ("lin_lin", "log_log"):
+        is_log = scale == "log_log"
+        fig, ax = plt.subplots(figsize=SLIDE_FIGSIZE)
+
+        for proc, results in results_by_proc.items():
+            analysis = analyses_by_proc[proc]
+            color, marker = palette.get(proc, ("#34495e", "o"))
+            N = analysis["N_arr"]
+            T_mean = np.maximum(analysis["T_arr"], 1e-9) if is_log else analysis["T_arr"]
+            T_std = np.array([r["wall_std_s"] for r in results], dtype=float)
+            b_emp = analysis["b_empirical"]
+            a_emp = analysis["a_empirical"]
+            r2_emp = analysis["r2_empirical"]
+            c_theor = analysis["c_theoretical"]
+            theor_tex = analysis["theor_tex"]
+            status = "PASS" if analysis["passed"] else "FAIL"
+
+            yerr = _safe_log_yerr(T_mean, T_std) if is_log else T_std
+            if is_log:
+                pts_label = (
+                    f"{proc}: meas $b={b_emp:.2f}$ vs exp "
+                    f"${analysis['expected_slope']:.2f}$ [{status}]"
+                )
+            else:
+                pts_label = f"{proc} (measured)"
+
+            ax.errorbar(
+                N,
+                T_mean,
+                yerr=yerr,
+                fmt=marker,
+                color=color,
+                markersize=7.5,
+                capsize=4,
+                label=pts_label,
+                zorder=4,
+            )
+
+            if len(N) >= 2:
+                N_dense = (
+                    np.logspace(np.log10(N.min()), np.log10(N.max()), 200)
+                    if is_log
+                    else np.linspace(N.min(), N.max(), 200)
+                )
+                T_dense_emp = np.maximum(a_emp * (N_dense ** b_emp), 1e-9)
+                basis_dense, _ = _theoretical_basis(N_dense, analysis["expected_big_o"])
+                T_dense_theor = np.maximum(c_theor * basis_dense, 1e-9)
+                ax.plot(
+                    N_dense,
+                    T_dense_emp,
+                    "-",
+                    color=color,
+                    lw=2.4,
+                    alpha=0.85,
+                    label=(
+                        None
+                        if is_log
+                        else f"{proc} fit: $\\mathcal{{O}}(N^{{{b_emp:.2f}}})$ ($R^2={r2_emp:.3f}$)"
+                    ),
+                )
+                ax.plot(
+                    N_dense,
+                    T_dense_theor,
+                    "--",
+                    color=color,
+                    lw=1.6,
+                    alpha=0.6,
+                    label=None if is_log else f"{proc} theory: ${theor_tex}$ [{status}]",
+                )
+
+        if is_log:
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+        scale_tag = "Log-Log" if is_log else "Linear"
+        ax.set_title(
+            f"{category_title} — Execution Time & Big-O Scaling ({scale_tag})\n{subtitle}",
+            fontsize=14,
+            fontweight="bold",
+            pad=12,
+        )
+        ax.set_xlabel(f"Number of Bodies (N){' [log]' if is_log else ''}", fontsize=12.5)
+        ax.set_ylabel(f"Total Wall Time (s){' [log]' if is_log else ''}", fontsize=12.5)
+        ax.tick_params(labelsize=11)
+        ax.legend(loc="upper left", fontsize=9.5, framealpha=0.92)
+        ax.grid(True, which="both" if is_log else "major", linestyle="--", alpha=0.6)
+        _save_fig(fig, f"{prefix}_wall_time_{scale}.png")
+
+    # 2. Time per Integration Step (lin-lin & log-log)
+    for scale in ("lin_lin", "log_log"):
+        is_log = scale == "log_log"
+        fig, ax = plt.subplots(figsize=SLIDE_FIGSIZE)
+
+        for proc, results in results_by_proc.items():
+            color, marker = palette.get(proc, ("#34495e", "o"))
+            N = np.array([r["n_bodies"] for r in results], dtype=float)
+            step_ms = np.array([r["step_time_mean_ms"] for r in results], dtype=float)
+            step_std = np.array([r["step_time_std_ms"] for r in results], dtype=float)
+            if is_log:
+                step_ms = np.maximum(step_ms, 1e-6)
+                yerr = _safe_log_yerr(step_ms, step_std)
+            else:
+                yerr = step_std
+            ax.errorbar(
+                N,
+                step_ms,
+                yerr=yerr,
+                fmt=f"-{marker}",
+                color=color,
+                lw=2.4,
+                markersize=7.5,
+                capsize=4,
+                label=proc,
+            )
+
+        if is_log:
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+        scale_tag = "Log-Log" if is_log else "Linear"
+        ax.set_title(
+            f"{category_title} — Time per Integration Step ({scale_tag})\n{subtitle}",
+            fontsize=14,
+            fontweight="bold",
+            pad=12,
+        )
+        ax.set_xlabel(f"Number of Bodies (N){' [log]' if is_log else ''}", fontsize=12.5)
+        ax.set_ylabel(f"Time per Step (ms){' [log]' if is_log else ''}", fontsize=12.5)
+        ax.tick_params(labelsize=11)
+        ax.legend(loc="upper left", fontsize=10, framealpha=0.92)
+        ax.grid(True, which="both" if is_log else "major", linestyle="--", alpha=0.6)
+        _save_fig(fig, f"{prefix}_step_time_{scale}.png")
+
+    # 3. Pairwise Throughput (M pairs/s) (lin-lin & log-log)
+    for scale in ("lin_lin", "log_log"):
+        is_log = scale == "log_log"
+        fig, ax = plt.subplots(figsize=SLIDE_FIGSIZE)
+
+        for proc, results in results_by_proc.items():
+            color, marker = palette.get(proc, ("#34495e", "o"))
+            N = np.array([r["n_bodies"] for r in results], dtype=float)
+            pairs_m = np.array([r.get("pairs_per_s_m_mean", 0.0) for r in results], dtype=float)
+            pairs_std = np.array([r.get("pairs_per_s_m_std", 0.0) for r in results], dtype=float)
+            if is_log:
+                pairs_m = np.maximum(pairs_m, 1e-6)
+                yerr = _safe_log_yerr(pairs_m, pairs_std)
+            else:
+                yerr = pairs_std
+
+            label = proc
+            if gpu_mode:
+                peak_vram = [r.get("peak_gpu_mem_mb", 0.0) for r in results]
+                max_vram = float(max(peak_vram)) if peak_vram else 0.0
+                if max_vram > 0:
+                    label = f"{proc} (peak VRAM {max_vram:.1f} MB)"
+
+            ax.errorbar(
+                N,
+                pairs_m,
+                yerr=yerr,
+                fmt=f"-{marker}",
+                color=color,
+                lw=2.4,
+                markersize=7.5,
+                capsize=4,
+                label=label,
+            )
+
+        if is_log:
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+        scale_tag = "Log-Log" if is_log else "Linear"
+        ax.set_title(
+            f"{category_title} — Pairwise Interaction Throughput ({scale_tag})\n{subtitle}",
+            fontsize=14,
+            fontweight="bold",
+            pad=12,
+        )
+        ax.set_xlabel(f"Number of Bodies (N){' [log]' if is_log else ''}", fontsize=12.5)
+        ax.set_ylabel(
+            f"Pairwise Throughput (M pairs/s){' [log]' if is_log else ''}",
+            fontsize=12.5,
+        )
+        ax.tick_params(labelsize=11)
+        ax.legend(loc="best", fontsize=10, framealpha=0.92)
+        ax.grid(True, which="both" if is_log else "major", linestyle="--", alpha=0.6)
+        _save_fig(fig, f"{prefix}_throughput_pairs_{scale}.png")
+
+    # 4. Memory Usage: GPU VRAM (gpu) or Peak Traced Heap (serial/mpi) (lin-lin & log-log)
+    mem_key = "peak_gpu_mem_mb" if gpu_mode else "peak_heap_mb"
+    mem_file_stem = f"{prefix}_memory_vram" if gpu_mode else f"{prefix}_memory_heap"
+    mem_title = "Peak GPU VRAM Usage" if gpu_mode else "Peak Traced Heap Memory Usage"
+    mem_ylabel = "Peak GPU VRAM (MB)" if gpu_mode else "Peak Traced Heap (MB)"
+
+    for scale in ("lin_lin", "log_log"):
+        is_log = scale == "log_log"
+        fig, ax = plt.subplots(figsize=SLIDE_FIGSIZE)
+
+        for proc, results in results_by_proc.items():
+            color, marker = palette.get(proc, ("#34495e", "o"))
+            N = np.array([r["n_bodies"] for r in results], dtype=float)
+            mem_vals = np.array([r.get(mem_key, 0.0) for r in results], dtype=float)
+            if is_log:
+                mem_vals = np.maximum(mem_vals, 1e-4)
+            ax.plot(
+                N,
+                mem_vals,
+                f"-{marker}",
+                color=color,
+                lw=2.4,
+                markersize=7.5,
+                label=proc,
+            )
+
+        if is_log:
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+        scale_tag = "Log-Log" if is_log else "Linear"
+        ax.set_title(
+            f"{category_title} — {mem_title} ({scale_tag})\n{subtitle}",
+            fontsize=14,
+            fontweight="bold",
+            pad=12,
+        )
+        ax.set_xlabel(f"Number of Bodies (N){' [log]' if is_log else ''}", fontsize=12.5)
+        ax.set_ylabel(f"{mem_ylabel}{' [log]' if is_log else ''}", fontsize=12.5)
+        ax.tick_params(labelsize=11)
+        ax.legend(loc="upper left", fontsize=10, framealpha=0.92)
+        ax.grid(True, which="both" if is_log else "major", linestyle="--", alpha=0.6)
+        _save_fig(fig, f"{mem_file_stem}_{scale}.png")
+
+    # 5. MPI Strong Scaling Speedup vs. Ranks (when >= 2 core counts were tested for an MPI solver)
+    if prefix == "mpi":
+        by_base_proc: dict[str, dict[int, list[dict]]] = {}
+        for results in results_by_proc.values():
+            if not results:
+                continue
+            base_p = str(results[0]["processor"])
+            ranks = int(results[0].get("mpi_ranks", 1))
+            by_base_proc.setdefault(base_p, {})[ranks] = results
+
+        multi_rank_solvers = {bp: rm for bp, rm in by_base_proc.items() if len(rm) >= 2}
+        if multi_rank_solvers:
+            for scale in ("lin_lin", "log_log"):
+                is_log = scale == "log_log"
+                fig, ax = plt.subplots(figsize=SLIDE_FIGSIZE)
+                all_ranks: list[int] = []
+                style_idx = 0
+
+                for base_p, rank_map in multi_rank_solvers.items():
+                    sorted_ranks = sorted(rank_map.keys())
+                    all_ranks.extend(sorted_ranks)
+                    base_r = sorted_ranks[0]
+                    # Pick the largest common N across all tested rank counts
+                    common_ns = sorted(
+                        set.intersection(
+                            *({int(e["n_bodies"]) for e in rank_map[r]} for r in sorted_ranks)
+                        )
+                    )
+                    if not common_ns:
+                        continue
+                    target_n = common_ns[-1]
+                    t_by_r = {
+                        r: next(float(e["wall_mean_s"]) for e in rank_map[r] if int(e["n_bodies"]) == target_n)
+                        for r in sorted_ranks
+                    }
+                    t_base = t_by_r[base_r]
+                    if t_base <= 0:
+                        continue
+                    speedups = [t_base / max(t_by_r[r], 1e-12) for r in sorted_ranks]
+                    color, marker = PALETTE.get(
+                        base_p, _SWEEP_STYLE_CYCLE[style_idx % len(_SWEEP_STYLE_CYCLE)]
+                    )
+                    style_idx += 1
+                    ax.plot(
+                        sorted_ranks,
+                        speedups,
+                        f"-{marker}",
+                        color=color,
+                        lw=2.5,
+                        markersize=8,
+                        label=f"{base_p} (N={target_n}, rel. to {base_r}C)",
+                    )
+
+                if all_ranks:
+                    r_unique = sorted(set(all_ranks))
+                    r_min = r_unique[0]
+                    ideal = [r / r_min for r in r_unique]
+                    ax.plot(
+                        r_unique,
+                        ideal,
+                        "--",
+                        color="#7f8c8d",
+                        lw=1.8,
+                        label=f"Ideal linear speedup (rel. to {r_min}C)",
+                    )
+
+                if is_log:
+                    ax.set_xscale("log")
+                    ax.set_yscale("log")
+                scale_tag = "Log-Log" if is_log else "Linear"
+                ax.set_title(
+                    f"{category_title} — Strong Scaling Speedup vs. MPI Ranks ({scale_tag})\n{subtitle}",
+                    fontsize=14,
+                    fontweight="bold",
+                    pad=12,
+                )
+                ax.set_xlabel(f"Number of MPI Ranks / Cores{' [log]' if is_log else ''}", fontsize=12.5)
+                ax.set_ylabel(f"Speedup (T_base / T_P){' [log]' if is_log else ''}", fontsize=12.5)
+                ax.tick_params(labelsize=11)
+                ax.legend(loc="upper left", fontsize=10, framealpha=0.92)
+                ax.grid(True, which="both" if is_log else "major", linestyle="--", alpha=0.6)
+                _save_fig(fig, f"{prefix}_strong_scaling_speedup_{scale}.png")
+
+    # 6. Roofline & Attained GFLOP/s standalone slides (lin-lin & log-log)
+    saved_paths.extend(
+        plot_roofline_slides(
+            results_by_proc=results_by_proc,
+            detected=detected,
+            palette=palette,
+            output_dir=output_dir,
+            prefix=prefix,
+            gpu_panel=gpu_mode,
+            n_timesteps=n_timesteps,
+            dt=dt,
+            n_cores=n_cores,
+        )
+    )
+    return saved_paths
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1400,6 +1837,73 @@ def main(argv: list[str] | None = None) -> None:
         save_csv_data(all_results, args.output_data)
 
     series_palette = build_series_palette(list(results_by_proc.keys()))
+
+    # Standalone 16:9 PowerPoint-slide plots (no subplots, lin-lin + log-log) per requested directory
+    slide_specs = [
+        (
+            args.plot_serial,
+            "serial",
+            "Serial CPU Solvers",
+            False,
+            "cpu",
+            {p: r for p, r in results_by_proc.items() if is_serial_cpu_processor(p)},
+        ),
+        (
+            args.plot_mpi,
+            "mpi",
+            "MPI CPU Solvers",
+            False,
+            "mpi",
+            {p: r for p, r in results_by_proc.items() if is_mpi_processor(p)},
+        ),
+        (
+            args.plot_gpu,
+            "gpu",
+            "GPU Solvers",
+            True,
+            "gpu",
+            {p: r for p, r in results_by_proc.items() if is_gpu_processor(p)},
+        ),
+    ]
+
+    has_slide_dirs = any(spec[0] is not None for spec in slide_specs)
+    for out_dir, prefix, cat_title, gpu_flag, scope_name, subset in slide_specs:
+        if out_dir is None:
+            continue
+        if not subset:
+            print(f"[INFO] --plot-{prefix} requested ({out_dir}), but no matching solvers were benchmarked.")
+            continue
+        subset_analyses = {p: analyses_by_proc[p] for p in subset}
+        plot_benchmark_slides(
+            results_by_proc=subset,
+            analyses_by_proc=subset_analyses,
+            n_timesteps=args.n_timesteps,
+            dt=args.dt,
+            output_dir=out_dir,
+            prefix=prefix,
+            category_title=cat_title,
+            gpu_mode=gpu_flag,
+            detected=detected_system,
+            plot_scope=scope_name,
+            palette=series_palette,
+            n_cores=max(n_cores_list),
+        )
+
+    # Legacy multi-panel plots (run by default if no --plot-* directories were given,
+    # or if --output-plot / --output-*-plot was explicitly requested alongside them).
+    explicit_legacy = any(
+        (
+            args.output_plot,
+            args.output_gpu_plot,
+            args.output_cpu_plot,
+            args.output_mpi_plot,
+            args.output_roofline_plot,
+        )
+    )
+    if has_slide_dirs and not explicit_legacy:
+        return
+
+    legacy_output_plot = args.output_plot or "benchmarks/complexity_scaling.png"
     all_gpu = all(is_gpu_processor(p) for p in results_by_proc)
     all_cpu = all(not is_gpu_processor(p) for p in results_by_proc)
     combined_scope = "gpu" if all_gpu else ("cpu" if all_cpu else "all")
@@ -1410,7 +1914,7 @@ def main(argv: list[str] | None = None) -> None:
         analyses_by_proc=analyses_by_proc,
         n_timesteps=args.n_timesteps,
         dt=args.dt,
-        output_path=args.output_plot,
+        output_path=legacy_output_plot,
         title_prefix="N-Body Simulation Complexity & Big-O Verification (All Solvers)",
         gpu_mode=all_gpu,
         detected=detected_system,
@@ -1422,7 +1926,7 @@ def main(argv: list[str] | None = None) -> None:
     gpu_results = {p: r for p, r in results_by_proc.items() if is_gpu_processor(p)}
     if gpu_results:
         gpu_analyses = {p: analyses_by_proc[p] for p in gpu_results}
-        gpu_plot_path = args.output_gpu_plot or derive_suffixed_plot_path(args.output_plot, "gpu")
+        gpu_plot_path = args.output_gpu_plot or derive_suffixed_plot_path(legacy_output_plot, "gpu")
         plot_benchmark_results(
             results_by_proc=gpu_results,
             analyses_by_proc=gpu_analyses,
@@ -1440,7 +1944,7 @@ def main(argv: list[str] | None = None) -> None:
     cpu_results = {p: r for p, r in results_by_proc.items() if not is_gpu_processor(p)}
     if cpu_results and (gpu_results or args.output_cpu_plot):
         cpu_analyses = {p: analyses_by_proc[p] for p in cpu_results}
-        cpu_plot_path = args.output_cpu_plot or derive_suffixed_plot_path(args.output_plot, "cpu")
+        cpu_plot_path = args.output_cpu_plot or derive_suffixed_plot_path(legacy_output_plot, "cpu")
         plot_benchmark_results(
             results_by_proc=cpu_results,
             analyses_by_proc=cpu_analyses,
@@ -1459,7 +1963,7 @@ def main(argv: list[str] | None = None) -> None:
     non_mpi_results = {p: r for p, r in results_by_proc.items() if not is_mpi_processor(p)}
     if mpi_results and (non_mpi_results or args.output_mpi_plot):
         mpi_analyses = {p: analyses_by_proc[p] for p in mpi_results}
-        mpi_plot_path = args.output_mpi_plot or derive_suffixed_plot_path(args.output_plot, "mpi")
+        mpi_plot_path = args.output_mpi_plot or derive_suffixed_plot_path(legacy_output_plot, "mpi")
         plot_benchmark_results(
             results_by_proc=mpi_results,
             analyses_by_proc=mpi_analyses,
@@ -1475,7 +1979,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # 5. Roofline Model plot (always generated using auto-detected & probed hardware parameters)
     roofline_plot_path = args.output_roofline_plot or derive_suffixed_plot_path(
-        args.output_plot, "roofline"
+        legacy_output_plot, "roofline"
     )
     plot_roofline_results(
         results_by_proc=results_by_proc,

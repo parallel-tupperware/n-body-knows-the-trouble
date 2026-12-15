@@ -1,12 +1,17 @@
 from models.generic_model import GenericModel
 from models.cpu_serial_model import CPUSerialModel
 from models.cpu_serial_barnes_hutt_model import CPUSerialBarnesHuttModel
+from models.cpu_serial_barnes_hutt_fp32_model import CPUSerialBarnesHuttFP32Model
 from models.cpu_serial_fmm_model import CPUSerialFMMModel
+from models.cpu_serial_fmm_fp32_model import CPUSerialFMMFP32Model
 from models.cpu_numba_upper_triangle_model import CPUNumbaUpperTriangleModel
 from models.cpu_numba_barnes_hutt_model import CPUNumbaBarnesHuttModel
+from models.cpu_numba_barnes_hutt_fp32_model import CPUNumbaBarnesHuttFP32Model
 from models.cpu_numba_fmm_model import CPUNumbaFMMModel
+from models.cpu_numba_fmm_fp32_model import CPUNumbaFMMFP32Model
 from models.cpu_mpi_even_full_model import CPUMPIEvenFullModel
 from models.cpu_mpi_even_symmetric_model import CPUMPIEvenSymmetricModel
+from models.cpu_mpi_even_symmetric_fp32_model import CPUMPIEvenSymmetricFP32Model
 from models.cpu_mpi_hilbert_full_model import CPUMPIHilbertFullModel
 from models.cpu_mpi_hilbert_symmetric_model import CPUMPIHilbertSymmetricModel
 from models.cpu_mpi_numba_symmetric_model import CPUMPINumbaSymmetricModel
@@ -19,12 +24,17 @@ class ModelFactory:
     PROCESSOR_MAP: dict[str, type[GenericModel]] = {
         "cpu-serial": CPUSerialModel,
         "cpu-serial-barnes-hutt": CPUSerialBarnesHuttModel,
+        "cpu-serial-barnes-hutt-fp32": CPUSerialBarnesHuttFP32Model,
         "cpu-serial-fmm": CPUSerialFMMModel,
+        "cpu-serial-fmm-fp32": CPUSerialFMMFP32Model,
         "cpu-numba-upper-triangle": CPUNumbaUpperTriangleModel,
         "cpu-numba-barnes-hutt": CPUNumbaBarnesHuttModel,
+        "cpu-numba-barnes-hutt-fp32": CPUNumbaBarnesHuttFP32Model,
         "cpu-numba-fmm": CPUNumbaFMMModel,
+        "cpu-numba-fmm-fp32": CPUNumbaFMMFP32Model,
         "cpu-mpi-even-full": CPUMPIEvenFullModel,
         "cpu-mpi-even-symmetric": CPUMPIEvenSymmetricModel,
+        "cpu-mpi-even-symmetric-fp32": CPUMPIEvenSymmetricFP32Model,
         "cpu-mpi-hilbert-full": CPUMPIHilbertFullModel,
         "cpu-mpi-hilbert-symmetric": CPUMPIHilbertSymmetricModel,
         "cpu-mpi-numba-symmetric": CPUMPINumbaSymmetricModel,
@@ -77,12 +87,21 @@ class ModelFactory:
             kwargs["side_len"] = side_len
         if args.processor in (
             "cpu-serial-barnes-hutt",
+            "cpu-serial-barnes-hutt-fp32",
             "cpu-serial-fmm",
+            "cpu-serial-fmm-fp32",
             "cpu-numba-barnes-hutt",
+            "cpu-numba-barnes-hutt-fp32",
             "cpu-numba-fmm",
+            "cpu-numba-fmm-fp32",
         ) and getattr(args, "theta", None) is not None:
             kwargs["theta"] = args.theta
-        if args.processor in ("cpu-serial-fmm", "cpu-numba-fmm") and getattr(args, "fmm_order", None) is not None:
+        if args.processor in (
+            "cpu-serial-fmm",
+            "cpu-serial-fmm-fp32",
+            "cpu-numba-fmm",
+            "cpu-numba-fmm-fp32",
+        ) and getattr(args, "fmm_order", None) is not None:
             kwargs["order"] = args.fmm_order
         if args.processor in ("cpu-mpi-hilbert-full", "cpu-mpi-hilbert-symmetric"):
             if getattr(args, "hilbert_order", None) is not None:

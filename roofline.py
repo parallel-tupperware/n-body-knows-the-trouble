@@ -149,6 +149,10 @@ class DetectedSystem:
 
         return used * self.profile.cpu_arch_per_core_fp64_gflops
 
+    def effective_cpu_peak_fp32_gflops(self, solver_cores: int | None = None) -> float:
+        """FP32 SIMD compute ceiling (2x FP64 SIMD lanes per core)."""
+        return 2.0 * self.effective_cpu_peak_fp64_gflops(solver_cores=solver_cores)
+
     @property
     def active_allocation_fp64_gflops(self) -> float:
         return self.effective_cpu_peak_fp64_gflops(solver_cores=self.active_cpu_cores)
@@ -1062,15 +1066,17 @@ def estimate_solver_work_and_traffic(
     verlet_flops = T * 14.0 * N
 
     is_gpu = processor.startswith("gpu")
-    elem_bytes = 4.0 if is_gpu else 8.0
-    precision = "FP32" if is_gpu else "FP64"
+    is_fp32 = is_gpu or processor.endswith("-fp32")
+    base_proc = processor[:-5] if processor.endswith("-fp32") else processor
+    elem_bytes = 4.0 if is_fp32 else 8.0
+    precision = "FP32" if is_fp32 else "FP64"
 
     verlet_bytes = T * 12.0 * N * elem_bytes
 
     pairs_full = N * N
     pairs_sym = 0.5 * N * max(0.0, N - 1.0)
 
-    if processor == "cpu-serial":
+    if base_proc == "cpu-serial":
         force_flops = n_force_evals * (13.0 * pairs_full)
         working_set_bytes = 7.0 * pairs_full * elem_bytes
         l3_ref = 16.0 * 1024.0 * 1024.0
@@ -1078,28 +1084,28 @@ def estimate_solver_work_and_traffic(
         stream_doubles = (2.0 * N) + spill * (10.0 * pairs_full)
         force_bytes = n_force_evals * stream_doubles * elem_bytes
 
-    elif processor == "cpu-numba-upper-triangle":
+    elif base_proc == "cpu-numba-upper-triangle":
         force_flops = n_force_evals * (15.0 * pairs_sym)
         force_bytes = n_force_evals * (6.5 * pairs_sym + 4.0 * pairs_full + 4.0 * N) * elem_bytes
 
-    elif processor in ("cpu-mpi-even-full", "cpu-mpi-hilbert-full"):
+    elif base_proc in ("cpu-mpi-even-full", "cpu-mpi-hilbert-full"):
         P = float(max(1, mpi_ranks))
         n_local = N / P
         n_row_tiles = math.ceil(n_local / max(1, tile_size))
         force_flops = n_force_evals * (13.0 * pairs_full)
-        locality_factor = 0.85 if "hilbert" in processor else 1.0
+        locality_factor = 0.85 if "hilbert" in base_proc else 1.0
         bytes_per_eval = (
             P * (n_row_tiles * 2.0 * N + 4.0 * n_local + 2.0 * N) * elem_bytes * locality_factor
         )
         force_bytes = n_force_evals * bytes_per_eval
 
-    elif processor in ("cpu-mpi-even-symmetric", "cpu-mpi-hilbert-symmetric"):
+    elif base_proc in ("cpu-mpi-even-symmetric", "cpu-mpi-hilbert-symmetric"):
         P = float(max(1, mpi_ranks))
         n_local = N / P
         n_row_tiles = math.ceil(n_local / max(1, tile_size))
         n_ring_steps = max(1.0, math.floor(P / 2.0))
         force_flops = n_force_evals * (15.0 * pairs_sym)
-        locality_factor = 0.85 if "hilbert" in processor else 1.0
+        locality_factor = 0.85 if "hilbert" in base_proc else 1.0
         bytes_per_eval = (
             P
             * (
@@ -1112,44 +1118,44 @@ def estimate_solver_work_and_traffic(
         )
         force_bytes = n_force_evals * bytes_per_eval
 
-    elif processor == "cpu-mpi-numba-symmetric":
+    elif base_proc == "cpu-mpi-numba-symmetric":
         # Folded-cyclic L1-tiled (64x512) Numba symmetric kernel + single Allreduce(2*N)
         P = float(max(1, mpi_ranks))
         n_local = N / P
         n_row_blocks = math.ceil(n_local / 64.0)
         force_flops = n_force_evals * (15.0 * pairs_sym)
         # Each rank streams pos_x, pos_y, acc_x, acc_y (~4*N) over upper-triangle half
-        # per 64-row block, plus MPI.Allreduce on (2, N) doubles
+        # per 64-row block, plus MPI.Allreduce on (2, N) elements
         bytes_per_eval = (
             P * (0.5 * n_row_blocks * 4.0 * N + 4.0 * N) * elem_bytes
         )
         force_bytes = n_force_evals * bytes_per_eval
 
-    elif processor in ("cpu-serial-barnes-hutt", "cpu-numba-barnes-hutt"):
+    elif base_proc in ("cpu-serial-barnes-hutt", "cpu-numba-barnes-hutt"):
         eff_theta = max(theta, 0.25)
         interactions_per_body = min(
             max(1.0, N - 1.0),
             max(4.0, (2.5 / (eff_theta * eff_theta)) * math.log2(max(2.0, N))),
         )
         force_flops = n_force_evals * (N * interactions_per_body * 16.0 + 12.0 * N * math.log2(max(2.0, N)))
-        bytes_per_node = 32.0 if processor == "cpu-numba-barnes-hutt" else 48.0
-        force_bytes = n_force_evals * (N * interactions_per_body * bytes_per_node + 32.0 * N)
+        floats_per_node = 4.0 if base_proc == "cpu-numba-barnes-hutt" else 6.0
+        force_bytes = n_force_evals * (N * interactions_per_body * floats_per_node + 4.0 * N) * elem_bytes
 
-    elif processor in ("cpu-serial-fmm", "cpu-numba-fmm"):
+    elif base_proc in ("cpu-serial-fmm", "cpu-numba-fmm"):
         p = float(max(1, fmm_order))
         near_per_body = min(max(1.0, N - 1.0), 24.0)
         force_flops = n_force_evals * N * (36.0 * p * p + 15.0 * near_per_body)
         force_bytes = n_force_evals * N * ((12.0 * p + 4.0 * near_per_body) * elem_bytes)
 
-    elif processor == "gpu-pytorch-naive":
+    elif base_proc == "gpu-pytorch-naive":
         force_flops = n_force_evals * (13.0 * pairs_full)
         force_bytes = n_force_evals * (10.0 * pairs_full + 4.0 * N) * elem_bytes
 
-    elif processor == "gpu-pytorch-upper-triangle":
+    elif base_proc == "gpu-pytorch-upper-triangle":
         force_flops = n_force_evals * (15.0 * pairs_sym)
         force_bytes = n_force_evals * (7.0 * pairs_sym + 4.0 * pairs_full + 4.0 * N) * elem_bytes
 
-    elif processor == "gpu-numba":
+    elif base_proc == "gpu-numba":
         W = float(max(1, gpu_tile_width))
         n_thread_groups = math.ceil(N / W)
         force_flops = n_force_evals * (14.0 * pairs_full)
@@ -1226,7 +1232,10 @@ def enrich_entry_with_roofline(
             ranks if proc.startswith("cpu-mpi-") else n_cores,
             detected.active_cpu_cores,
         )
-        peak_compute = detected.effective_cpu_peak_fp64_gflops(solver_cores=used_cores)
+        if est["precision"] == "FP32":
+            peak_compute = detected.effective_cpu_peak_fp32_gflops(solver_cores=used_cores)
+        else:
+            peak_compute = detected.effective_cpu_peak_fp64_gflops(solver_cores=used_cores)
         peak_bw = detected.peak_cpu_bw_gbs
 
     if peak_compute > 0 and peak_bw > 0:
@@ -1400,12 +1409,20 @@ def _draw_single_roofline_panel(
         active_peak = detected.active_allocation_fp64_gflops
         tag_kind = "Probed" if p.cpu_probed_fp64_gflops > 0 else "Est."
 
+        has_cpu_fp32 = any(
+            r.get("precision") == "FP32" for rows in subset_results.values() for r in rows
+        )
         ceilings = [
             (f"1-Core FP64 {tag_kind} ({one_core:.1f} GFLOP/s)", one_core, "-.", 1.6),
         ]
         if active_c > 1 and active_peak > one_core * 1.02:
             ceilings.append(
                 (f"Active {active_c}C FP64 {tag_kind} ({active_peak:.1f} GFLOP/s)", active_peak, "-", 2.3)
+            )
+        if has_cpu_fp32:
+            fp32_peak = 2.0 * active_peak
+            ceilings.append(
+                (f"Active {active_c}C FP32 {tag_kind} ({fp32_peak:.1f} GFLOP/s)", fp32_peak, "--", 2.0)
             )
         arch_peak = active_c * p.cpu_arch_per_core_fp64_gflops
         if p.cpu_probed_fp64_gflops > 0 and arch_peak > active_peak * 1.15:
@@ -1619,3 +1636,275 @@ def plot_roofline_results(
     plt.savefig(output_path, dpi=200)
     plt.close(fig)
     print(f"Roofline model plot successfully saved → {output_path}")
+
+
+SLIDE_FIGSIZE: tuple[float, float] = (13.333, 7.5)  # Standard 16:9 PowerPoint widescreen slide
+SLIDE_DPI: int = 200
+
+
+def plot_roofline_slides(
+    results_by_proc: dict[str, list[dict]],
+    detected: DetectedSystem,
+    palette: dict[str, tuple[str, str]],
+    output_dir: str,
+    *,
+    prefix: str,
+    gpu_panel: bool,
+    n_timesteps: int,
+    dt: float,
+    n_cores: int | None = None,
+    figsize: tuple[float, float] = SLIDE_FIGSIZE,
+) -> list[str]:
+    """
+    Save standalone 16:9 PowerPoint-slide Roofline and Attained-GFLOP/s plots
+    (no subplots), each in both ``lin_lin`` and ``log_log`` versions, into
+    *output_dir*.
+    """
+    if not results_by_proc:
+        return []
+
+    os.makedirs(output_dir, exist_ok=True)
+    plt.style.use(
+        "seaborn-v0_8-darkgrid"
+        if "seaborn-v0_8-darkgrid" in plt.style.available
+        else "default"
+    )
+
+    p = detected.profile
+    saved_paths: list[str] = []
+
+    all_oi = [
+        max(1e-3, float(r.get("operational_intensity", 0.1)))
+        for rows in results_by_proc.values()
+        for r in rows
+    ]
+    all_gf = [
+        max(1e-4, float(r.get("attained_gflops", 1e-3)))
+        for rows in results_by_proc.values()
+        for r in rows
+    ]
+
+    if gpu_panel:
+        bw = detected.effective_gpu_bw_gbs
+        gpu_name = p.gpu_model or "CUDA GPU"
+        ceilings: list[tuple[str, float, str, float]] = []
+        if detected.effective_gpu_fp32_gflops > 0:
+            ceilings.append(
+                (f"{gpu_name} FP32 Probed Peak ({detected.effective_gpu_fp32_gflops:.0f} GFLOP/s)",
+                 detected.effective_gpu_fp32_gflops, "-", 2.5)
+            )
+        if detected.effective_gpu_fp64_gflops > 0:
+            ceilings.append(
+                (f"{gpu_name} FP64 Probed Peak ({detected.effective_gpu_fp64_gflops:.0f} GFLOP/s)",
+                 detected.effective_gpu_fp64_gflops, "--", 1.8)
+            )
+        bw_label = f"GPU VRAM Bandwidth ({bw:.0f} GB/s, probed)"
+        hw_tag = detected.hardware_label("gpu")
+    else:
+        bw = detected.peak_cpu_bw_gbs
+        one_core = detected.effective_cpu_1core_fp64_gflops
+        active_c = detected.active_cpu_cores
+        active_peak = detected.active_allocation_fp64_gflops
+        tag_kind = "Probed" if p.cpu_probed_fp64_gflops > 0 else "Est."
+        has_cpu_fp32 = any(
+            r.get("precision") == "FP32" for rows in results_by_proc.values() for r in rows
+        )
+        ceilings = [
+            (f"1-Core FP64 {tag_kind} ({one_core:.1f} GFLOP/s)", one_core, "-.", 1.8),
+        ]
+        if active_c > 1 and active_peak > one_core * 1.02:
+            ceilings.append(
+                (f"Active {active_c}C FP64 {tag_kind} ({active_peak:.1f} GFLOP/s)", active_peak, "-", 2.5)
+            )
+        if has_cpu_fp32:
+            fp32_peak = 2.0 * active_peak
+            ceilings.append(
+                (f"Active {active_c}C FP32 {tag_kind} ({fp32_peak:.1f} GFLOP/s)", fp32_peak, "--", 2.1)
+            )
+        arch_peak = active_c * p.cpu_arch_per_core_fp64_gflops
+        if p.cpu_probed_fp64_gflops > 0 and arch_peak > active_peak * 1.15:
+            ceilings.append(
+                (f"Active {active_c}C Arch. Theoretical ({arch_peak:.1f} GFLOP/s)", arch_peak, ":", 1.5)
+            )
+        bw_label = (
+            f"DRAM Bandwidth ({bw:.1f} GB/s, probed)"
+            if p.cpu_mem_bw_gbs > 0
+            else f"DRAM Bandwidth ({bw:.1f} GB/s)"
+        )
+        hw_tag = detected.hardware_label("cpu")
+
+    max_peak = max([c[1] for c in ceilings] or [100.0])
+    primary_peak = (
+        ceilings[1][1]
+        if (not gpu_panel and len(ceilings) > 1)
+        else (ceilings[0][1] if ceilings else 100.0)
+    )
+    primary_ridge = (primary_peak / bw) if bw > 0 else 1.0
+    roof_colors = ["#7f8c8d", "#c0392b", "#2c3e50", "#8e44ad"]
+    subtitle = f"{hw_tag}  |  T = {n_timesteps} steps, dt = {dt}"
+
+    # 1 & 2. Standalone Roofline plots (lin-lin and log-log)
+    for scale in ("lin_lin", "log_log"):
+        is_log = scale == "log_log"
+        fig, ax = plt.subplots(figsize=figsize)
+
+        if is_log:
+            oi_min = min(min(all_oi) * 0.45, 0.04)
+            oi_max = max(max(all_oi) * 2.5, primary_ridge * 4.0, 64.0)
+            x_grid = np.logspace(np.log10(oi_min), np.log10(oi_max), 400)
+            y_min = min(min(all_gf) * 0.30, 1e-2)
+            y_max = max(max_peak * 4.0, max(all_gf) * 2.5)
+        else:
+            oi_min = 0.0
+            oi_max = max(max(all_oi) * 1.25, primary_ridge * 1.6 if bw > 0 else 10.0)
+            x_grid = np.linspace(0.0, oi_max, 400)
+            y_min = 0.0
+            y_max = max(max_peak * 1.15, max(all_gf) * 1.25)
+
+        if bw > 0:
+            max_ridge = max_peak / bw
+            x_ramp = x_grid[x_grid <= max_ridge * 1.15]
+            ax.plot(x_ramp, bw * x_ramp, color="#2c3e50", lw=2.6, label=bw_label, zorder=3)
+
+        for idx, (label, peak_val, ls, lw) in enumerate(ceilings):
+            rc = roof_colors[idx % len(roof_colors)]
+            if bw > 0:
+                envelope = np.minimum(peak_val, bw * x_grid)
+                ax.plot(x_grid, envelope, linestyle=ls, color=rc, lw=lw, label=label, zorder=3)
+                ridge_x = peak_val / bw
+                if oi_min < ridge_x < oi_max:
+                    ax.scatter([ridge_x], [peak_val], marker="D", s=48, color=rc, zorder=5)
+            else:
+                ax.axhline(peak_val, linestyle=ls, color=rc, lw=lw, label=label, zorder=3)
+
+        if bw > 0 and oi_min < primary_ridge < oi_max:
+            ax.axvline(primary_ridge, color="#c0392b", linestyle=":", lw=1.4, alpha=0.65)
+            ax.axvspan(oi_min, primary_ridge, color="#3498db", alpha=0.05)
+            ax.axvspan(primary_ridge, oi_max, color="#e67e22", alpha=0.05)
+
+        for proc, rows in results_by_proc.items():
+            color, marker = palette.get(proc, ("#34495e", "o"))
+            ois = np.array([max(1e-4, float(r["operational_intensity"])) for r in rows])
+            gfs = np.array([max(1e-5, float(r["attained_gflops"])) for r in rows])
+            ns = np.array([int(r["n_bodies"]) for r in rows])
+            sizes = np.linspace(48.0, 115.0, len(rows))
+            ax.plot(ois, gfs, "-", color=color, lw=2.0, alpha=0.8, zorder=4)
+            ax.scatter(
+                ois,
+                gfs,
+                s=sizes,
+                marker=marker,
+                color=color,
+                edgecolors="white",
+                linewidths=0.7,
+                zorder=5,
+                label=f"{proc} (max {gfs.max():.2f} GF/s @ I={ois[-1]:.2f})",
+            )
+            ax.annotate(
+                f"N={ns[-1]}",
+                (ois[-1], gfs[-1]),
+                textcoords="offset points",
+                xytext=(6, 5),
+                fontsize=9.5,
+                color=color,
+                alpha=0.95,
+            )
+
+        if is_log:
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+        ax.set_xlim(oi_min, oi_max)
+        ax.set_ylim(y_min, y_max)
+
+        scale_tag = "Log-Log" if is_log else "Linear"
+        ax.set_title(
+            f"Roofline Model ({scale_tag})\n{subtitle}",
+            fontsize=14,
+            fontweight="bold",
+            pad=12,
+        )
+        ax.set_xlabel(
+            f"Operational Intensity I (FLOP / Byte){' [log]' if is_log else ''}",
+            fontsize=12.5,
+        )
+        ax.set_ylabel(
+            f"Attained Performance (GFLOP / s){' [log]' if is_log else ''}",
+            fontsize=12.5,
+        )
+        ax.tick_params(labelsize=11)
+
+        if bw > 0 and oi_min < primary_ridge < oi_max:
+            y_txt = y_min * 1.45 if is_log else y_max * 0.03
+            x_mem = math.sqrt(oi_min * primary_ridge) if is_log else 0.5 * primary_ridge
+            x_cmp = math.sqrt(primary_ridge * oi_max) if is_log else 0.5 * (primary_ridge + oi_max)
+            ax.text(
+                x_mem, y_txt, "Memory-Bound",
+                ha="center", va="bottom", fontsize=10, fontweight="bold",
+                color="#2471a3", alpha=0.85,
+            )
+            ax.text(
+                x_cmp, y_txt, "Compute-Bound",
+                ha="center", va="bottom", fontsize=10, fontweight="bold",
+                color="#ba4a00", alpha=0.85,
+            )
+
+        ax.legend(loc="upper left", fontsize=9.5, framealpha=0.92)
+        ax.grid(True, which="both" if is_log else "major", linestyle="--", alpha=0.55)
+        fig.tight_layout()
+
+        out_path = os.path.join(output_dir, f"{prefix}_roofline_{scale}.png")
+        fig.savefig(out_path, dpi=SLIDE_DPI)
+        plt.close(fig)
+        saved_paths.append(out_path)
+        print(f"Plot saved → {out_path}")
+
+    # 3 & 4. Standalone Attained GFLOP/s vs N plots (lin-lin and log-log)
+    for scale in ("lin_lin", "log_log"):
+        is_log = scale == "log_log"
+        fig, ax = plt.subplots(figsize=figsize)
+
+        for proc, rows in results_by_proc.items():
+            color, marker = palette.get(proc, ("#34495e", "o"))
+            ns = np.array([int(r["n_bodies"]) for r in rows], dtype=float)
+            gfs = np.array([float(r["attained_gflops"]) for r in rows], dtype=float)
+            pcts = np.array([float(r.get("roofline_pct", 0.0)) for r in rows], dtype=float)
+            if is_log:
+                gfs = np.maximum(gfs, 1e-5)
+            ax.plot(
+                ns,
+                gfs,
+                f"-{marker}",
+                color=color,
+                lw=2.4,
+                markersize=7.5,
+                label=f"{proc} ({pcts[-1]:.1f}% of roof @ N={int(ns[-1])})",
+            )
+
+        if is_log:
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+
+        scale_tag = "Log-Log" if is_log else "Linear"
+        ax.set_title(
+            f"Attained Compute Throughput vs. Particle Count ({scale_tag})\n{subtitle}",
+            fontsize=14,
+            fontweight="bold",
+            pad=12,
+        )
+        ax.set_xlabel(f"Number of Bodies (N){' [log]' if is_log else ''}", fontsize=12.5)
+        ax.set_ylabel(
+            f"Attained Performance (GFLOP / s){' [log]' if is_log else ''}",
+            fontsize=12.5,
+        )
+        ax.tick_params(labelsize=11)
+        ax.legend(loc="best", fontsize=10, framealpha=0.92)
+        ax.grid(True, which="both" if is_log else "major", linestyle="--", alpha=0.55)
+        fig.tight_layout()
+
+        out_path = os.path.join(output_dir, f"{prefix}_attained_gflops_{scale}.png")
+        fig.savefig(out_path, dpi=SLIDE_DPI)
+        plt.close(fig)
+        saved_paths.append(out_path)
+        print(f"Plot saved → {out_path}")
+
+    return saved_paths

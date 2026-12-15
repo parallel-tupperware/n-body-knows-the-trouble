@@ -33,13 +33,18 @@ n-body-knows-the-trouble/
 │   ├── generic_model.py # GenericModel ABC (ICs, evaluation, saving)
 │   ├── cpu_serial_model.py
 │   ├── cpu_serial_barnes_hutt_model.py
+│   ├── cpu_serial_barnes_hutt_fp32_model.py
 │   ├── cpu_serial_fmm_model.py
+│   ├── cpu_serial_fmm_fp32_model.py
 │   ├── cpu_numba_upper_triangle_model.py
 │   ├── cpu_numba_barnes_hutt_model.py
+│   ├── cpu_numba_barnes_hutt_fp32_model.py
 │   ├── cpu_numba_fmm_model.py
+│   ├── cpu_numba_fmm_fp32_model.py
 │   ├── cpu_mpi_base.py
 │   ├── cpu_mpi_even_full_model.py
 │   ├── cpu_mpi_even_symmetric_model.py
+│   ├── cpu_mpi_even_symmetric_fp32_model.py
 │   ├── cpu_mpi_hilbert_full_model.py
 │   ├── cpu_mpi_hilbert_symmetric_model.py
 │   ├── cpu_mpi_numba_symmetric_model.py
@@ -76,7 +81,7 @@ n-body-knows-the-trouble/
 
 | Argument | Type | Default | Description |
 |---|---|---|---|
-| `--processor` | string | **Required** | Choice of back-end: `cpu-serial`, `cpu-serial-barnes-hutt`, `cpu-serial-fmm`, `cpu-numba-upper-triangle`, `cpu-numba-barnes-hutt`, `cpu-numba-fmm`, `cpu-mpi-even-full`, `cpu-mpi-even-symmetric`, `cpu-mpi-hilbert-full`, `cpu-mpi-hilbert-symmetric`, `cpu-mpi-numba-symmetric`, `gpu-pytorch-naive`, `gpu-pytorch-upper-triangle`, or `gpu-numba`. |
+| `--processor` | string | **Required** | Choice of back-end: `cpu-serial`, `cpu-serial-barnes-hutt`, `cpu-serial-barnes-hutt-fp32`, `cpu-serial-fmm`, `cpu-serial-fmm-fp32`, `cpu-numba-upper-triangle`, `cpu-numba-barnes-hutt`, `cpu-numba-barnes-hutt-fp32`, `cpu-numba-fmm`, `cpu-numba-fmm-fp32`, `cpu-mpi-even-full`, `cpu-mpi-even-symmetric`, `cpu-mpi-even-symmetric-fp32`, `cpu-mpi-hilbert-full`, `cpu-mpi-hilbert-symmetric`, `cpu-mpi-numba-symmetric`, `gpu-pytorch-naive`, `gpu-pytorch-upper-triangle`, or `gpu-numba`. |
 | `--theta` | float | `0.5` | Opening-angle threshold for Barnes-Hut / FMM solvers. |
 | `--fmm-order` | int | `5` | Multipole expansion order for `cpu-serial-fmm` / `cpu-numba-fmm`. |
 | `--n-bodies` | int | None | Number of random particles to generate (mutually exclusive with `--initial-condition`). |

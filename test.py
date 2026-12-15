@@ -48,14 +48,19 @@ import roofline
 from model_factory import ModelFactory
 from models import (
     CPUMPIEvenFullModel,
+    CPUMPIEvenSymmetricFP32Model,
     CPUMPIEvenSymmetricModel,
     CPUMPIHilbertFullModel,
     CPUMPIHilbertSymmetricModel,
     CPUMPINumbaSymmetricModel,
+    CPUNumbaBarnesHuttFP32Model,
     CPUNumbaBarnesHuttModel,
+    CPUNumbaFMMFP32Model,
     CPUNumbaFMMModel,
     CPUNumbaUpperTriangleModel,
+    CPUSerialBarnesHuttFP32Model,
     CPUSerialBarnesHuttModel,
+    CPUSerialFMMFP32Model,
     CPUSerialFMMModel,
     CPUSerialModel,
     DEFAULT_MG,
@@ -212,12 +217,17 @@ class TestGenericModelAndFactory(unittest.TestCase):
         expected = {
             "cpu-serial",
             "cpu-serial-barnes-hutt",
+            "cpu-serial-barnes-hutt-fp32",
             "cpu-serial-fmm",
+            "cpu-serial-fmm-fp32",
             "cpu-numba-upper-triangle",
             "cpu-numba-barnes-hutt",
+            "cpu-numba-barnes-hutt-fp32",
             "cpu-numba-fmm",
+            "cpu-numba-fmm-fp32",
             "cpu-mpi-even-full",
             "cpu-mpi-even-symmetric",
+            "cpu-mpi-even-symmetric-fp32",
             "cpu-mpi-hilbert-full",
             "cpu-mpi-hilbert-symmetric",
             "cpu-mpi-numba-symmetric",
@@ -450,6 +460,48 @@ class TestCPUSolversAndPhysics(unittest.TestCase):
         np.testing.assert_allclose(nb_fmm.Pos, serial_fmm.Pos, rtol=1e-10, atol=1e-10)
         np.testing.assert_allclose(nb_fmm.Vel, serial_fmm.Vel, rtol=1e-10, atol=1e-10)
         self.assertLess(np.max(np.abs(nb_fmm.Pos - ref.Pos)), 1e-2)
+
+    def test_fp32_serial_barnes_hutt_and_fmm_match_fp64(self):
+        pos = _make_deterministic_positions(24, seed=53)
+        ref_bh = CPUSerialBarnesHuttModel(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5)
+        ref_bh.solve(save=False, verbose=False)
+        bh32 = CPUSerialBarnesHuttFP32Model(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5)
+        bh32.solve(save=False, verbose=False)
+        self.assertEqual(bh32.Pos.dtype, np.float32)
+        self.assertEqual(bh32.Vel.dtype, np.float32)
+        np.testing.assert_allclose(bh32.Pos, ref_bh.Pos, rtol=1e-4, atol=1e-4)
+
+        ref_fmm = CPUSerialFMMModel(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5, order=5)
+        ref_fmm.solve(save=False, verbose=False)
+        fmm32 = CPUSerialFMMFP32Model(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5, order=5)
+        fmm32.solve(save=False, verbose=False)
+        self.assertEqual(fmm32.Pos.dtype, np.float32)
+        self.assertEqual(fmm32.Vel.dtype, np.float32)
+        np.testing.assert_allclose(fmm32.Pos, ref_fmm.Pos, rtol=1e-4, atol=1e-4)
+
+        # Verify Roofline reports FP32 precision and 2x operational intensity vs FP64
+        w64 = roofline.estimate_solver_work_and_traffic("cpu-mpi-even-symmetric", 1000, 20, mpi_ranks=4)
+        w32 = roofline.estimate_solver_work_and_traffic("cpu-mpi-even-symmetric-fp32", 1000, 20, mpi_ranks=4)
+        self.assertEqual(w64["precision"], "FP64")
+        self.assertEqual(w32["precision"], "FP32")
+        self.assertAlmostEqual(w32["operational_intensity"], 2.0 * w64["operational_intensity"], places=5)
+
+    @unittest.skipUnless(HAS_NUMBA, "numba is not installed")
+    def test_fp32_numba_barnes_hutt_and_fmm_match_fp64(self):
+        pos = _make_deterministic_positions(24, seed=59)
+        ref_bh = CPUSerialBarnesHuttModel(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5)
+        ref_bh.solve(save=False, verbose=False)
+        nb_bh32 = CPUNumbaBarnesHuttFP32Model(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5)
+        nb_bh32.solve(save=False, verbose=False)
+        self.assertEqual(nb_bh32.Pos.dtype, np.float32)
+        np.testing.assert_allclose(nb_bh32.Pos, ref_bh.Pos, rtol=1e-4, atol=1e-4)
+
+        ref_fmm = CPUSerialFMMModel(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5, order=5)
+        ref_fmm.solve(save=False, verbose=False)
+        nb_fmm32 = CPUNumbaFMMFP32Model(pos.copy(), dt=0.05, n_timesteps=8, theta=0.5, order=5)
+        nb_fmm32.solve(save=False, verbose=False)
+        self.assertEqual(nb_fmm32.Pos.dtype, np.float32)
+        np.testing.assert_allclose(nb_fmm32.Pos, ref_fmm.Pos, rtol=1e-4, atol=1e-4)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -710,7 +762,7 @@ np.testing.assert_allclose(model.Vel, ref.Vel, rtol=1e-10, atol=1e-10)
             self.assertTrue(os.path.isfile(plot_out))
             with open(csv_out, newline="") as f:
                 rows = list(csv.DictReader(f))
-            expected_mpi_procs = 5 if HAS_NUMBA else 4
+            expected_mpi_procs = 6 if HAS_NUMBA else 5
             self.assertEqual(len(rows), expected_mpi_procs * 2)  # MPI processors x 2 N values
 
 
@@ -1008,6 +1060,7 @@ class TestBenchmarkTool(unittest.TestCase):
             [
                 "cpu-mpi-even-full",
                 "cpu-mpi-even-symmetric",
+                "cpu-mpi-even-symmetric-fp32",
                 "cpu-mpi-hilbert-full",
                 "cpu-mpi-hilbert-symmetric",
                 "cpu-mpi-numba-symmetric",
@@ -1229,6 +1282,150 @@ class TestBenchmarkTool(unittest.TestCase):
                 sorted({int(r["mpi_ranks"]) for r in csv_rows}),
                 [4, 8, 16, 32],
             )
+
+    def test_benchmark_slide_plot_directories_16_9_lin_and_log(self):
+        import struct
+        from unittest import mock
+
+        # Verify --plot-pgu alias maps to plot_gpu as well as --plot-gpu
+        parser = bench.build_parser()
+        p_alias = parser.parse_args(["--plot-pgu", "/tmp/gpu_out"])
+        self.assertEqual(p_alias.plot_gpu, "/tmp/gpu_out")
+
+        def _png_size(path: Path) -> tuple[int, int]:
+            with open(path, "rb") as f:
+                header = f.read(24)
+            self.assertEqual(header[:8], b"\x89PNG\r\n\x1a\n")
+            return struct.unpack(">II", header[16:24])
+
+        def fake_run(proc, run_args, *, detected=None):
+            c = int(run_args.n_cores) if bench.is_mpi_processor(proc) else 1
+            is_gpu = bench.is_gpu_processor(proc)
+            rows = []
+            for n in run_args.n_bodies:
+                wall = (1e-6 * (n ** 2)) / (20.0 if is_gpu else c)
+                entry = {
+                    "processor": proc,
+                    "device": "GPU" if is_gpu else "CPU",
+                    "expected_big_o": "O(N^2)",
+                    "n_bodies": n,
+                    "wall_mean_s": wall,
+                    "wall_std_s": wall * 0.05,
+                    "cpu_mean_s": wall * c,
+                    "step_time_mean_ms": wall * 1000.0 / run_args.n_timesteps,
+                    "step_time_std_ms": 0.01,
+                    "peak_heap_mb": 4.0 * (n / 100.0),
+                    "peak_gpu_mem_mb": 64.0 * (n / 100.0) if is_gpu else 0.0,
+                    "rss_mb": 60.0,
+                    "pairs_per_s_m_mean": (n * (n - 1) * 0.5 * run_args.n_timesteps / wall) / 1e6,
+                    "pairs_per_s_m_std": 0.05,
+                    "body_steps_per_s_mean": (n * run_args.n_timesteps) / wall,
+                    "body_steps_per_s_std": 0.0,
+                    "mpi_ranks": c,
+                }
+                roofline.enrich_entry_with_roofline(
+                    entry,
+                    detected,
+                    n_timesteps=run_args.n_timesteps,
+                    n_cores=c,
+                    mpi_ranks=c,
+                )
+                rows.append(entry)
+            return rows
+
+        det_sys = roofline.detect_system_profile(
+            cpu_brand="AMD EPYC 9654",
+            cpu_flags={"avx512f"},
+            physical_cores=32,
+            total_ram_gb=128.0,
+            gpu_name="NVIDIA GeForce RTX 5090",
+            gpu_count=1,
+            gpu_vram_gb=32.0,
+            run_probe=False,
+            peak_cpu_fp64_gflops_override=2000.0,
+            peak_cpu_bw_gbs_override=300.0,
+            peak_gpu_fp32_gflops_override=95000.0,
+            peak_gpu_bw_gbs_override=1600.0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serial_dir = Path(tmp) / "serial_plots"
+            mpi_dir = Path(tmp) / "mpi_plots"
+            gpu_dir = Path(tmp) / "gpu_plots"
+            csv_out = os.path.join(tmp, "all.csv")
+
+            with (
+                mock.patch.object(bench, "_mpi_env_rank_size", return_value=None),
+                mock.patch.object(bench, "_resolve_detected_system", return_value=det_sys),
+                mock.patch.object(bench, "run_benchmark_for_processor", side_effect=fake_run),
+            ):
+                bench.main([
+                    "--processor", "cpu-serial", "cpu-mpi-numba-symmetric", "gpu-numba",
+                    "--n-cores", "4", "8",
+                    "--n-bodies", "100", "200",
+                    "--n-timesteps", "10",
+                    "--repeats", "1",
+                    "--warmup", "0",
+                    "--output-data", csv_out,
+                    "--plot-serial", str(serial_dir),
+                    "--plot-mpi", str(mpi_dir),
+                    "--plot-pgu", str(gpu_dir),
+                ])
+
+            expected_serial = {
+                "serial_wall_time_lin_lin.png",
+                "serial_wall_time_log_log.png",
+                "serial_step_time_lin_lin.png",
+                "serial_step_time_log_log.png",
+                "serial_throughput_pairs_lin_lin.png",
+                "serial_throughput_pairs_log_log.png",
+                "serial_memory_heap_lin_lin.png",
+                "serial_memory_heap_log_log.png",
+                "serial_roofline_lin_lin.png",
+                "serial_roofline_log_log.png",
+                "serial_attained_gflops_lin_lin.png",
+                "serial_attained_gflops_log_log.png",
+            }
+            expected_mpi = {
+                "mpi_wall_time_lin_lin.png",
+                "mpi_wall_time_log_log.png",
+                "mpi_step_time_lin_lin.png",
+                "mpi_step_time_log_log.png",
+                "mpi_throughput_pairs_lin_lin.png",
+                "mpi_throughput_pairs_log_log.png",
+                "mpi_memory_heap_lin_lin.png",
+                "mpi_memory_heap_log_log.png",
+                "mpi_strong_scaling_speedup_lin_lin.png",
+                "mpi_strong_scaling_speedup_log_log.png",
+                "mpi_roofline_lin_lin.png",
+                "mpi_roofline_log_log.png",
+                "mpi_attained_gflops_lin_lin.png",
+                "mpi_attained_gflops_log_log.png",
+            }
+            expected_gpu = {
+                "gpu_wall_time_lin_lin.png",
+                "gpu_wall_time_log_log.png",
+                "gpu_step_time_lin_lin.png",
+                "gpu_step_time_log_log.png",
+                "gpu_throughput_pairs_lin_lin.png",
+                "gpu_throughput_pairs_log_log.png",
+                "gpu_memory_vram_lin_lin.png",
+                "gpu_memory_vram_log_log.png",
+                "gpu_roofline_lin_lin.png",
+                "gpu_roofline_log_log.png",
+                "gpu_attained_gflops_lin_lin.png",
+                "gpu_attained_gflops_log_log.png",
+            }
+
+            self.assertEqual({p.name for p in serial_dir.glob("*.png")}, expected_serial)
+            self.assertEqual({p.name for p in mpi_dir.glob("*.png")}, expected_mpi)
+            self.assertEqual({p.name for p in gpu_dir.glob("*.png")}, expected_gpu)
+
+            # Verify every single generated PNG has 16:9 PowerPoint aspect ratio
+            for out_dir in (serial_dir, mpi_dir, gpu_dir):
+                for png in out_dir.glob("*.png"):
+                    w, h = _png_size(png)
+                    self.assertAlmostEqual(w / h, 16.0 / 9.0, places=2, msg=f"{png.name}: {w}x{h}")
 
 
 # ═════════════════════════════════════════════════════════════════════════════
