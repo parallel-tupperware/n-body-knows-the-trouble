@@ -1,3 +1,5 @@
+import warnings
+
 from models.generic_model import GenericModel
 from models.cpu_serial_model import CPUSerialModel
 from models.cpu_serial_barnes_hutt_model import CPUSerialBarnesHuttModel
@@ -21,6 +23,14 @@ from models.gpu_numba_model import GPUNumbaModel
 
 
 class ModelFactory:
+    CURRENT_CLASSES: tuple[type[GenericModel], ...] = (
+        CPUMPIEvenSymmetricFP32Model,
+        CPUNumbaBarnesHuttFP32Model,
+        CPUNumbaFMMFP32Model,
+        CPUNumbaUpperTriangleModel,
+        GPUNumbaModel,
+    )
+
     PROCESSOR_MAP: dict[str, type[GenericModel]] = {
         "cpu-serial": CPUSerialModel,
         "cpu-serial-barnes-hutt": CPUSerialBarnesHuttModel,
@@ -116,4 +126,10 @@ class ModelFactory:
 
         # ── Dispatch to subclass ─────────────────────────────────────────
         subclass = cls.get_model_class(args.processor)
+        if subclass not in cls.CURRENT_CLASSES:
+            warnings.warn(
+                f"{subclass.__name__} is deprecated and may be removed in a future release.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         return subclass(**kwargs)

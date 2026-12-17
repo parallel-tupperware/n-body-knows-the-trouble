@@ -21,6 +21,7 @@ Can be used from main.py or as a standalone CLI::
 
 import os
 import argparse
+import warnings
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
@@ -64,6 +65,7 @@ class GenericRenderer(ABC):
         extent: str = "both",
         xlim: tuple[float, float] | None = None,
         ylim: tuple[float, float] | None = None,
+        side_len: float | None = None,
         fps: int = DEFAULT_FPS,
         bitrate: float = DEFAULT_BITRATE,
         dpi: int = DEFAULT_DPI,
@@ -86,6 +88,14 @@ class GenericRenderer(ABC):
         # Custom bounds if explicitly given
         self.custom_xlim = xlim
         self.custom_ylim = ylim
+        self.side_len = side_len
+
+        if side_len is None:
+            warnings.warn(
+                "No side_len was given to the renderer; please input a proper value to get a good render.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     # ── Extent calculation helpers ───────────────────────────────────────
 
@@ -143,6 +153,7 @@ class GenericRenderer(ABC):
             output = f"renders/{input_stem}.mp4"
 
         extent = getattr(args, "extent", "both")
+        side_len = getattr(args, "side_len", None)
         fps = getattr(args, "fps", DEFAULT_FPS)
         bitrate = getattr(args, "bitrate", DEFAULT_BITRATE)
         dpi = getattr(args, "dpi", DEFAULT_DPI)
@@ -158,6 +169,7 @@ class GenericRenderer(ABC):
         kwargs = dict(
             output=output,
             extent=extent,
+            side_len=side_len,
             fps=fps,
             bitrate=bitrate,
             dpi=dpi,
@@ -359,6 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="both",
         help="Extent to render: 'both' (default, produces 2 videos), 'full', or 'initial' (initial extent + 20%%).",
     )
+    parser.add_argument("--side-len", type=float, default=None, help="Domain side length for rendering.")
     parser.add_argument("--fps", type=int, default=DEFAULT_FPS)
     parser.add_argument("--bitrate", type=float, default=DEFAULT_BITRATE)
     parser.add_argument("--dpi", type=int, default=DEFAULT_DPI)
