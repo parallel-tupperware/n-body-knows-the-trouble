@@ -287,7 +287,8 @@ Because all subclasses inherit from `GenericModel`, initial condition generation
 
 ## 7. Reproduction of results:
 To reproduce the experiments shown in the presentation, there are 3 separate scripts which each assume a clean install of a linux based system. As they activly clone the repo, adding them as a script in them would be superfluous.
-They can be copied from the following code blocks for each type of benchmark:
+They can be copied from the following code blocks for each type of benchmark. Make sure that the output locations exist on your machine.
+As the project did not use Delftblue, no slurm files are given.
 
 #### CPU Serial Benchmark
 
