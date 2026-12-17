@@ -284,3 +284,67 @@ Video saved → renders/zoom.mp4
 To add a new CPU, MPI, or GPU solver, create a subclass of `GenericModel` in `models/`, implement `_run_solver(self)`, and register it in `ModelFactory.PROCESSOR_MAP` in `model_factory.py`.
 
 Because all subclasses inherit from `GenericModel`, initial condition generation, timing, memory monitoring, result saving, benchmarking, and video rendering will automatically work without any extra boilerplate!
+
+## 7. Reproduction of results:
+To reproduce the experiments shown in the presentation, there are 3 separate scripts which each assume a clean install of a linux based system. As they activly clone the repo, adding them as a script in them would be superfluous.
+They can be copied from the following code blocks for each type of benchmark:
+
+#### CPU Serial Benchmark
+
+```
+#!/usr/bin/bash
+wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
+bash Miniconda3-latest-Linux-x86_64.sh -b
+~/miniconda3/bin/conda init
+source "$HOME/miniconda3/etc/profile.d/conda.sh"
+conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main
+conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
+conda install -c conda-forge htop -y
+git clone https://github.com/parallel-tupperware/n-body-knows-the-trouble.git
+cd /n-body-knows-the-trouble
+python install.py
+conda activate nbody
+python bench.py --processor cpu-numba-barnes-hutt-fp32 cpu-numba-fmm-fp32 --n-bodies 1000 10000 100000 1000000 --n-timesteps 1000 --warmup 0 --repeats 1 --plot-serial /workspace/serial_plots --output-data /workspace/serial_plots/scaling_data.csv --save --save-dir /workspace/serial_plots/results
+runpodctl remove pod $RUNPOD_POD_ID
+```
+
+#### CPU MPI Benchmark
+
+```
+#!/usr/bin/bash
+wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
+bash Miniconda3-latest-Linux-x86_64.sh -b
+~/miniconda3/bin/conda init
+source "$HOME/miniconda3/etc/profile.d/conda.sh"
+conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main
+conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
+conda install -c conda-forge htop -y
+git clone https://github.com/parallel-tupperware/n-body-knows-the-trouble.git
+cd /n-body-knows-the-trouble
+python install.py
+conda activate nbody
+python bench.py --processor cpu-mpi-even-symmetric-fp32 --n-cores 2 4 8 16 32 --n-bodies 500 1000 2000 5000 10000 20000 50000 100000 --n-timesteps 100 --warmup 0 --repeats 1 --plot-mpi /workspace/mpi_fp32_plots --output-data /workspace/serial_plots/scaling_data.csv --save --save-dir /workspace/serial_plots/results
+runpodctl remove pod $RUNPOD_POD_ID
+```
+
+#### GPU Benchmark
+
+```
+#!/usr/bin/bash
+wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
+bash Miniconda3-latest-Linux-x86_64.sh -b
+~/miniconda3/bin/conda init
+source "$HOME/miniconda3/etc/profile.d/conda.sh"
+conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main
+conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
+conda install -c conda-forge nvtop -y
+conda install -c conda-forge htop -y
+git clone https://github.com/parallel-tupperware/n-body-knows-the-trouble.git
+#pwd
+#ls
+cd /n-body-knows-the-trouble
+python install.py
+conda activate nbody
+python bench.py --processor gpu-numba --n-bodies 10000 100000 1000000 --n-timesteps 1000 --warmup 1 --repeats 5 --output-plot /workspace/rtxpro6000/complexity_scaling_gpu.png --output-gpu-plot /workspace/rtxpro6000/gpu_plot.png --output-roofline-plot /workspace/rtxpro6000/roofline_plot.png --output-data /workspace/rtxpro6000/results.csv
+runpodctl remove pod $RUNPOD_POD_ID	
+```
