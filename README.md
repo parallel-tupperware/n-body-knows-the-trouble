@@ -53,6 +53,7 @@ n-body-knows-the-trouble/
 │   └── gpu_numba_model.py
 ├── renderers.py         # GenericRenderer ABC + DiscreteRenderer / DensityRenderer (+ CLI)
 ├── bench.py             # Benchmarking & complexity scaling analysis tool
+├── verify.py            # Standalone trajectory verification CLI (reference vs. candidate)
 ├── environment.yml      # Conda environment definition
 ├── results/             # Saved simulation trajectories (.npy)
 ├── renders/             # Generated video animations (.mp4)
@@ -75,6 +76,7 @@ flowchart TD
         MAIN["main.py (Simulation CLI)"]
         BENCH["bench.py (Benchmarking & Scaling CLI)"]
         REND_CLI["renderers.py (Standalone Renderer CLI)"]
+        VERIFY["verify.py (Trajectory Verification CLI)"]
     end
 
     subgraph Core ["Factory & Base Abstractions"]
@@ -128,6 +130,7 @@ flowchart TD
     S_GPU --> RES
 
     RES --> GREND
+    RES --> VERIFY
     DISC --> VID
     DENS --> VID
     BENCH --> BMOUT
@@ -363,13 +366,76 @@ Video saved → renders/zoom.mp4
 
 ---
 
-## 6. Guide for Group Members Implementing New Solvers
+## 6. How to Use the Verification Tool (`verify.py`)
+
+`verify.py` is a standalone CLI tool for checking whether a candidate simulation result (`.npy`) matches a reference result (`.npy`) that is assumed to be the true, physically accurate solution (for example, comparing an FP32 or approximate Barnes--Hut/FMM run against a double-precision exact reference started from the same initial conditions).
+
+### What It Checks
+Both `.npy` files must store trajectory arrays of shape `(2, N, T+1)`. `verify.py` casts both arrays to `float64` for analysis and evaluates:
+1. **Shape & Finiteness:** Verifies identical `(2, N, T+1)` shapes and confirms no `NaN` or `Inf` values appear.
+2. **Initial Condition Consistency ($t = 0$):** Confirms both runs started from the same initial particle coordinates (`--ic-tol`).
+3. **Position Accuracy:** Computes global and final-step Euclidean RMSE, mean error, maximum single-particle error, and global relative $L_2$ error across all particles and timesteps.
+4. **Physical Invariants:** Checks maximum center-of-mass (CoM) deviation against the reference (momentum conservation for an isolated equal-mass system) and reports each trajectory's CoM drift as well as maximum relative radius-of-gyration error.
+
+The script exits with status code **`0`** on `PASS` and **`1`** on `FAIL`, making it suitable for automated pipelines.
+
+### CLI Arguments
+
+| Argument | Type | Default | Description |
+|---|---|---|---|
+| `--reference`, `-r` | path | **Required** | Path to the reference `.npy` file assumed to be true and physical. |
+| `--candidate`, `-c` | path | **Required** | Path to the candidate `.npy` file to be checked. |
+| `--rmse-tol` | float | `1e-2` | Maximum allowed global Euclidean position RMSE. |
+| `--rel-tol` | float | `1e-2` | Maximum allowed global relative $L_2$ error. |
+| `--com-tol` | float | `1e-3` | Maximum allowed center-of-mass deviation from the reference. |
+| `--max-error-tol` | float | None | Optional hard upper bound on the single-particle max Euclidean error. |
+| `--ic-tol` | float | `1e-5` | Maximum allowed Euclidean difference at $t = 0$. |
+| `--plot` | path | None | Optional `.png` output path to save position and CoM error curves over time. |
+| `--json` | path | None | Optional `.json` output path to save machine-readable verification metrics. |
+
+### Sample Usages & Outputs (`verify.py`)
+
+#### Example A: Verify a Candidate Trajectory Against a Reference
+```bash
+python verify.py --reference results/ref_exact_fp64.npy --candidate results/bh_fp32.npy
+```
+
+**Output:**
+```
+────────────────────────────────────────────────────────────
+ N-Body Trajectory Verification  [PASS]
+────────────────────────────────────────────────────────────
+ Reference file      : results/ref_exact_fp64.npy (float64)
+ Candidate file      : results/bh_fp32.npy (float32)
+ Particles (N)       : 400
+ Timesteps (T)       : 500
+ IC max error (t=0)  : 3.1245e-06
+ Global RMSE         : 1.4820e-03
+ Global mean error   : 8.9104e-04
+ Global max error    : 1.2035e-02
+ Final-step RMSE     : 3.0412e-03
+ Final-step max err  : 1.2035e-02
+ Relative L2 error   : 1.6210e-05
+ Max CoM deviation   : 4.1022e-05
+ Ref / Cand CoM drift: 1.4211e-14 / 4.1022e-05
+ Max rel Rg error    : 2.3180e-05
+────────────────────────────────────────────────────────────
+```
+
+#### Example B: Custom Tolerances with Diagnostic Plot & JSON Report
+```bash
+python verify.py -r results/ref.npy -c results/cand.npy --rmse-tol 1e-3 --max-error-tol 5e-2 --plot benchmarks/verify_errors.png --json benchmarks/verify_report.json
+```
+
+---
+
+## 7. Guide for Group Members Implementing New Solvers
 
 To add a new CPU, MPI, or GPU solver, create a subclass of `GenericModel` in `models/`, implement `_run_solver(self)`, and register it in `ModelFactory.PROCESSOR_MAP` in `model_factory.py`.
 
 Because all subclasses inherit from `GenericModel`, initial condition generation, timing, memory monitoring, result saving, benchmarking, and video rendering will automatically work without any extra boilerplate!
 
-## 7. Reproduction of results:
+## 8. Reproduction of results:
 To reproduce the experiments shown in the presentation, there are 3 separate scripts which each assume a clean install of a linux based system. As they activly clone the repo, adding them as a script in them would be superfluous.
 They can be copied from the following code blocks for each type of benchmark. Make sure that the output locations exist on your machine.
 As the project did not use Delftblue, no slurm files are given.
