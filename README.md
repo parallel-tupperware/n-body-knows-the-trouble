@@ -59,6 +59,90 @@ n-body-knows-the-trouble/
 └── benchmarks/          # Benchmark scaling plots (.png) and metrics (.csv)
 ```
 
+### Architecture Schematic
+
+```mermaid
+flowchart TD
+    subgraph Setup ["Environment, Tooling & Tests"]
+        ENV["environment.yml"]
+        INST["install.py (Conda / DelftBlue SLURM setup)"]
+        TEST["test.py (unittest suite)"]
+        PROTO["Main.py (standalone prototype)"]
+        ENV --> INST
+    end
+
+    subgraph CLI ["CLI Entry Points"]
+        MAIN["main.py (Simulation CLI)"]
+        BENCH["bench.py (Benchmarking & Scaling CLI)"]
+        REND_CLI["renderers.py (Standalone Renderer CLI)"]
+    end
+
+    subgraph Core ["Factory & Base Abstractions"]
+        FACTORY["model_factory.py (ModelFactory)"]
+        GENERIC["models/generic_model.py (GenericModel ABC)"]
+        MPIBASE["models/cpu_mpi_base.py (CPUMPIBaseModel + Hilbert)"]
+        ROOF["roofline.py (Hardware Probe & Roofline Model)"]
+    end
+
+    subgraph Solvers ["Solver Backends (models/)"]
+        S_SER["CPU Serial (NumPy): Direct, Barnes-Hut (FP64/FP32), FMM (FP64/FP32)"]
+        S_NB["CPU Numba (@njit): Upper-Triangle*, Barnes-Hut (FP64/FP32*), FMM (FP64/FP32*)"]
+        S_MPI["CPU MPI (mpi4py): Even Full/Sym (FP64/FP32*), Hilbert Full/Sym, MPI+Numba Sym"]
+        S_GPU["GPU (CUDA): PyTorch Naive/Upper-Tri, Numba CUDA*"]
+    end
+
+    subgraph Rendering ["Visualization (renderers.py)"]
+        GREND["GenericRenderer ABC"]
+        DISC["DiscreteRenderer (scatter)"]
+        DENS["DensityRenderer (2D heatmap)"]
+        GREND --> DISC
+        GREND --> DENS
+    end
+
+    subgraph Outputs ["Generated Artifacts"]
+        RES["results/*.npy (shape 2 x N x T+1)"]
+        VID["renders/*.mp4 (full & initial extents)"]
+        BMOUT["benchmarks/*.csv & *.png (scaling + roofline plots)"]
+    end
+
+    MAIN --> FACTORY
+    MAIN --> GREND
+    BENCH --> FACTORY
+    BENCH --> ROOF
+    REND_CLI --> GREND
+
+    FACTORY --> S_SER
+    FACTORY --> S_NB
+    FACTORY --> S_MPI
+    FACTORY --> S_GPU
+
+    GENERIC -. "inherited by" .-> S_SER
+    GENERIC -. "inherited by" .-> S_NB
+    GENERIC -. "inherited by" .-> MPIBASE
+    GENERIC -. "inherited by" .-> S_GPU
+    MPIBASE -. "inherited by" .-> S_MPI
+
+    S_SER --> RES
+    S_NB --> RES
+    S_MPI --> RES
+    S_GPU --> RES
+
+    RES --> GREND
+    DISC --> VID
+    DENS --> VID
+    BENCH --> BMOUT
+    ROOF --> BMOUT
+
+    TEST -. "validates" .-> MAIN
+    TEST -. "validates" .-> BENCH
+    TEST -. "validates" .-> FACTORY
+    TEST -. "validates" .-> GREND
+    TEST -. "validates" .-> ROOF
+    TEST -. "validates" .-> INST
+```
+
+> `*` marks the 5 current (non-deprecated) solver classes in `ModelFactory.CURRENT_CLASSES`: `CPUMPIEvenSymmetricFP32Model`, `CPUNumbaBarnesHuttFP32Model`, `CPUNumbaFMMFP32Model`, `CPUNumbaUpperTriangleModel`, and `GPUNumbaModel`.
+
 ### Data Structures & File Conventions
 
 - **Initial Conditions file** (`--initial-condition <path.npy>`):
